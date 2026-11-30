@@ -119,6 +119,20 @@ setInterval(function () {
   users.forEach(function (u, id) { if (now - u.t > 5 * 60000) users.delete(id); });
 }, 60000);
 
+// ---------- Онлайн: уникальные игроки, пингавшие сервер за последние 25 секунд ----------
+const ONLINE_MS = 25000;
+const presence = new Map();
+function seen(id) { presence.set(id, Date.now()); }
+function onlineCount() {
+  const now = Date.now(); let n = 0;
+  presence.forEach(function (t) { if (now - t < ONLINE_MS) n++; });
+  return n;
+}
+setInterval(function () {
+  const now = Date.now();
+  presence.forEach(function (t, id) { if (now - t > 5 * 60000) presence.delete(id); });
+}, 60000);
+
 // ---------- HTTP ----------
 function send(res, code, body, headers) {
   res.writeHead(code, Object.assign({
@@ -158,10 +172,19 @@ const server = http.createServer(async function (req, res) {
       if (!id) return send(res, 401, "unauthorized");
       const x = b.x, y = b.y, c = b.c;
       if (!Number.isInteger(x) || !Number.isInteger(y) || !Number.isInteger(c) ||
-          x < 0 || y < 0 || x >= SIZE || y >= SIZE || c < 1 || c > COLORS) return send(res, 400, "bad pixel");
-      if (!spend(id)) return send(res, 429, "too fast");
+          x < 0 || y < 0 || x >= SIZE || y >= SIZE || c < 0 || c > COLORS) return send(res, 400, "bad pixel");
+      seen(id);
+      if (c === 0) {
+        if (id !== OWNER_ID) return send(res, 403, "forbidden");   // стирать может только владелец, без траты зарядов
+      } else if (!spend(id)) return send(res, 429, "too fast");
       board[y * SIZE + x] = c; touch();
       return send(res, 200, "ok");
+    }
+    if (req.method === "POST" && url === "/online") {
+      const b = await readJson(req);
+      const id = verify(b.initData);
+      if (id) seen(id);
+      return send(res, 200, JSON.stringify({ online: onlineCount() }), { "Content-Type": "application/json" });
     }
     if (req.method === "POST" && url === "/clear") {
       const b = await readJson(req);
