@@ -1,6 +1,8 @@
 // Сервер Telegyou: поле, пиксели, онлайн и рейтинг топ-100. Нужен только Node 18+.
-// Переменные окружения: BOT_TOKEN (обязательно), DATABASE_URL (или SUPABASE_URL и SUPABASE_KEY), SUPPORT_BOT, PORT, OWNER_ID, DATA_FILE, ADMIN_CODE (пароль админ-панели).
-const http = require('http'), crypto = require('crypto'), fs = require('fs');
+// ADVENT_OFFSET (часовой пояс календаря, по умолчанию 4).
+// Переменные окружения: BOT_TOKEN (обязательно), DATABASE_URL (или SUPABASE_URL и SUPABASE_KEY), SUPPORT_BOT, PORT, OWNER_ID, DATA_FILE, ADMIN_CODE (пароль админ-панели),
+// GROUP_BOT=1 (бот в группах раздаёт бонусную валюту), BOT_ADMIN_CODE (пароль админ-панели в боте).
+const http = require('http'), crypto = require('crypto'), fs = require('fs'), banner = require('./banner');
 
 const SIZE = 500, MAX_CHARGES = 5, REGEN_MS = 60000, COLORS = 17, TOP = 100;
 const TOKEN = process.env.BOT_TOKEN;
@@ -9,6 +11,9 @@ const DATA_FILE = process.env.DATA_FILE || 'data.json';
 if (!TOKEN) { console.error('Задай переменную окружения BOT_TOKEN'); process.exit(1); }
 
 let board = Array(SIZE * SIZE).fill('0'), users = {}, contest = null, closedAt = 0, support = { waiting: {}, replies: {} }, news = [], posts = [], stats = {};
+let joins = {}; // заявки на вступление в чаты, где бот админ
+let payouts = []; // заявки на вывод звёзд
+let wallet = {}, groups = {}; // бонусная валюта и розыгрыши в группах
 let settings = { game: true, note: '' }, edits = {}; // выключатель игры и правки новостей из админ-панели
 // первый запуск: переносим рисунок со старого сервера
 if (!fs.existsSync(DATA_FILE) && fs.existsSync(__dirname + '/board.txt')) {
@@ -17,7 +22,7 @@ if (!fs.existsSync(DATA_FILE) && fs.existsSync(__dirname + '/board.txt')) {
 }
 if (fs.existsSync(DATA_FILE)) {
   const d = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
-  board = d.board.split(''); users = d.users; contest = d.contest || null; closedAt = d.closedAt || 0; support = d.support || support; news = d.news || []; posts = d.posts || []; stats = d.stats || {}; settings = d.settings || settings; edits = d.edits || {};
+  board = d.board.split(''); users = d.users; payouts = d.payouts || []; contest = d.contest || null; closedAt = d.closedAt || 0; support = d.support || support; news = d.news || []; posts = d.posts || []; stats = d.stats || {}; settings = d.settings || settings; edits = d.edits || {}; wallet = d.wallet || {}; groups = d.groups || {}; joins = d.joins || {};
 }
 // База: Render Postgres (DATABASE_URL), или Supabase (SUPABASE_URL и SUPABASE_KEY), иначе файл
 const PG_URL = process.env.DATABASE_URL || '';
@@ -49,9 +54,9 @@ async function load() {
   if (!rows.length) { dirty = true; return; } // пустая база: запишем то, что есть
   const d = rows[0].data;
   if (typeof d.board !== 'string' || d.board.length !== SIZE * SIZE) throw new Error('в базе повреждённое поле');
-  board = d.board.split(''); users = d.users; contest = d.contest || null;
+  board = d.board.split(''); users = d.users; payouts = d.payouts || []; contest = d.contest || null;
   closedAt = d.closedAt || 0; support = d.support || support; news = d.news || [];
-  posts = d.posts || []; stats = d.stats || {}; settings = d.settings || settings; edits = d.edits || {};
+  posts = d.posts || []; stats = d.stats || {}; settings = d.settings || settings; edits = d.edits || {}; wallet = d.wallet || {}; groups = d.groups || {}; joins = d.joins || {};
 }
 // если базу прочитать не удалось, сервер не запускается, чтобы не затереть данные
 const ready = load().catch(e => { console.error('Не удалось загрузить данные:', e.message); process.exit(1); });
@@ -61,7 +66,7 @@ function save() {
   if (saving) return saving;
   if (!dirty) return Promise.resolve();
   dirty = false;
-  const data = { board: board.join(''), users, contest, closedAt, support, news, posts, stats, settings, edits };
+  const data = { board: board.join(''), users, payouts, contest, closedAt, support, news, posts, stats, settings, edits, wallet, groups, joins };
   saving = (async () => {
     try {
       if (pool) await pool.query('insert into telegyou_state (id, data) values (1, $1) on conflict (id) do update set data = excluded.data, updated_at = now()', [JSON.stringify(data)]);
@@ -155,16 +160,339 @@ async function api(method, body) {
 const askButton = { inline_keyboard: [[{ text: '✍️ Написать в поддержку', callback_data: 'support' }]] };
 const say = (chat_id, text, extra) => api('sendMessage', { chat_id, text, ...extra });
 
+// ====== Бот в группах: бонусная валюта за общение (включается GROUP_BOT=1) ======
+// Бот работает только там, где он админ. Каждый участник получает за выигрыш PRIZE.
+// DRAWS: не чаще раза в every минут выбрать people случайных участников из тех, кто общался
+const GROUP_BOT = process.env.GROUP_BOT === '1', SUPPORT = process.env.SUPPORT_BOT === '1';
+const PRIZE = 5, MINUTE = Number(process.env.GROUP_MINUTE_MS) || 60000;
+const DRAWS = [{ every: 3, people: 1 }, { every: 10, people: 2 }, { every: 30, people: 5 }, { every: 60, people: 10 }];
+const BOT_ID = Number(TOKEN.split(':')[0]), adminCache = new Map(), commandAt = new Map();
+const html = t => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const mention = (id, w) => '<a href="tg://user?id=' + id + '">' + html(w.name) + '</a>';
+function purse(f) { // кошелёк участника, имя обновляется из Telegram
+  const w = wallet[f.id] || (wallet[f.id] = { coins: 0 });
+  w.name = [f.first_name, f.last_name].filter(Boolean).join(' ').slice(0, 64) || 'Участник';
+  w.username = f.username || '';
+  return w;
+}
+const nick = w => w.username ? '@' + w.username : w.name;
+const isBanned = id => String(id) !== OWNER_ID && !!((users[id] && users[id].banned) || (wallet[id] && wallet[id].banned));
+// сообщение с баннером; если картинку отправить нельзя, уходит обычный текст
+const sendBanner = (chat, names, amount, footer, text, extra) => sendPicture(chat, () => banner.render(names, amount, footer), text, extra);
+async function sendPicture(chat, draw_, text, extra = {}) {
+  let picture = null;
+  try { picture = await draw_(); } catch (e) { console.error('Баннер:', e.message); }
+  if (picture) {
+    const form = new FormData();
+    for (const [k, v] of Object.entries({ chat_id: chat, caption: text, parse_mode: 'HTML', ...extra })) form.append(k, typeof v === 'object' ? JSON.stringify(v) : String(v));
+    form.append('photo', new Blob([picture], { type: 'image/jpeg' }), 'telegyou.jpg');
+    const r = await (await fetch(TG_API + 'sendPhoto', { method: 'POST', body: form, signal: AbortSignal.timeout(40000) })).json();
+    if (r.ok) return r.result;
+    if (!/not enough rights|PHOTO|photo/i.test(r.description)) throw new Error('sendPhoto: ' + r.description);
+  }
+  return say(chat, text, { parse_mode: 'HTML', ...extra });
+}
+
+// ------ личный чат с ботом: кнопки, ежечасный бонус, админ-панель ------
+const BONUS = 10, BONUS_EVERY = 60 * MINUTE;
+const sha_ = t => crypto.createHash('sha256').update(String(t).trim()).digest();
+const BOT_ADMIN_HASH = process.env.BOT_ADMIN_CODE ? sha_(process.env.BOT_ADMIN_CODE) : Buffer.from('1f8b6d5a89242a0984816601b1a527ed239e16e213182481301d2706f4396703', 'hex');
+const pending = new Map(), botAdmins = new Map(), botFails = new Map();
+let botStrangers = [];
+const btn = (text, data) => ({ text, callback_data: data });
+const menu = () => ({ inline_keyboard: [
+  [btn('🎁 Получить бонус', 'b:bonus'), btn('💸 Вывод', 'b:out')],
+  [btn('🔐 Админ панель', 'b:admin')],
+  ...(SUPPORT ? askButton.inline_keyboard : [])
+] });
+function subscribe(id) { const w = wallet[id]; if (!w.next) { w.next = Date.now() + BONUS_EVERY; dirty = true; } return w.next - Date.now(); }
+function waitText(ms) {
+  const min = Math.max(1, Math.ceil(ms / MINUTE));
+  return 'Бонус начислится через ' + (min >= 60 ? 'час' : min + ' мин') + '.';
+}
+const adminOn = id => (botAdmins.get(id) || 0) > Date.now();
+const adminMenu = () => ({ inline_keyboard: [
+  [btn('📊 Статистика', 'b:a:stats'), btn('🏆 Топ балансов', 'b:a:top')],
+  [btn('👤 Найти игрока', 'b:a:find'), btn('📥 Заявки в чаты', 'b:a:joins')],
+  [btn('Бонус каждый час: ' + (settings.bonus === false ? 'выкл' : 'вкл'), 'b:a:bonus')],
+  [btn('Розыгрыши в группах: ' + (settings.draws === false ? 'выкл' : 'вкл'), 'b:a:draws')],
+  [btn('Выйти', 'b:a:exit')]
+] });
+const showAdmin = (chat, text = 'Админ-панель') => say(chat, text, { reply_markup: adminMenu() });
+function showPlayer(chat, id, head = '') {
+  const w = wallet[id];
+  return say(chat, head + 'Ник: ' + nick(w) + '\nID: ' + id + '\nБаланс: ' + w.coins + (isBanned(id) ? '\nЗаблокирован ⛔' : ''), { reply_markup: { inline_keyboard: [
+    [btn('+10', 'b:a:add:' + id), btn('−10', 'b:a:sub:' + id), btn('Задать баланс', 'b:a:set:' + id)],
+    ...(id === OWNER_ID ? [] : [[isBanned(id) ? btn('Разбанить', 'b:a:unban:' + id) : btn('Заблокировать', 'b:a:ban:' + id)]]),
+    [btn('← Меню', 'b:a:menu')]
+  ] } });
+}
+// ------ заявки на вступление. Бот видит только заявки, пришедшие, пока он админ и запущен ------
+const JOIN_BATCH = 50;
+function room(c) {
+  const key = String(c.id), r = joins[key] || (joins[key] = { auto: false, ids: {} });
+  r.title = String(c.title || r.title || key).slice(0, 64);
+  return r;
+}
+async function approve(chat, uid) { // 'ok' принята, 'gone' заявки уже нет, 'fail' не получилось
+  try { await api('approveChatJoinRequest', { chat_id: chat, user_id: Number(uid) }); return 'ok'; }
+  catch (e) {
+    if (/HIDE_REQUESTER_MISSING|USER_ALREADY_PARTICIPANT|USER_CHANNELS_TOO_MUCH|deactivated/i.test(e.message)) return 'gone';
+    console.error('Заявка в ' + chat + ':', e.message); return 'fail';
+  }
+}
+async function onJoin(j) {
+  const chat = String(j.chat.id), uid = String(j.from.id), r = room(j.chat);
+  dirty = true;
+  if (r.auto && (await approve(chat, uid)) !== 'fail') { delete r.ids[uid]; return; }
+  if (Object.keys(r.ids).length < 5000) r.ids[uid] = 1;
+}
+// пароль не даёт власти над чужими чатами: нажимающий сам должен быть админом чата с правом приглашать
+async function manages(chat, uid) {
+  try {
+    const m = await api('getChatMember', { chat_id: chat, user_id: Number(uid) });
+    return m.status === 'creator' || (m.status === 'administrator' && m.can_invite_users === true);
+  } catch { return false; }
+}
+async function showJoins(chat, head = '') {
+  const lines = [], keys = [];
+  for (const [id, r] of Object.entries(joins)) {
+    if (keys.length >= 20 || !(await manages(id, chat))) continue;
+    const n = Object.keys(r.ids).length;
+    lines.push('💬 ' + r.title + ': заявок ' + n + (r.auto ? ' · автоприём включён' : ''));
+    keys.push([btn('✅ Принять (' + n + ') ' + r.title.slice(0, 20), 'b:a:accept:' + id)], [btn((r.auto ? 'Выключить' : 'Включить') + ' автоприём ' + r.title.slice(0, 20), 'b:a:auto:' + id)]);
+  }
+  keys.push([btn('🔄 Обновить', 'b:a:joins'), btn('← Меню', 'b:a:menu')]);
+  const text = lines.length ? lines.join('\n') : 'Чатов пока нет. Добавь бота в чат админом с правом приглашать участников. Ты тоже должен быть админом этого чата.';
+  return say(chat, head + text, { reply_markup: { inline_keyboard: keys } });
+}
+const accepting = new Set();
+async function joinAction(chat, action, target) {
+  const r = Object.hasOwn(joins, target) ? joins[target] : null;
+  if (!r || !(await manages(target, chat))) return showJoins(chat, 'Нет доступа к этому чату.\n\n');
+  if (!(await isAdmin(target, true))) return showJoins(chat, 'Бот в этом чате не админ, принять нельзя.\n\n');
+  if (action === 'auto') { r.auto = !r.auto; dirty = true; if (!r.auto) return showJoins(chat, 'Автоприём выключен.\n\n'); }
+  if (accepting.has(target)) return say(chat, 'Заявки этого чата уже принимаются.');
+  accepting.add(target);
+  let ok = 0, failed = false;
+  try {
+    for (const uid of Object.keys(r.ids).slice(0, JOIN_BATCH)) {
+      const res = await approve(target, uid);
+      if (res === 'fail') { failed = true; break; }
+      delete r.ids[uid]; dirty = true;
+      if (res === 'ok') ok++;
+    }
+  } finally { accepting.delete(target); }
+  const left = Object.keys(r.ids).length;
+  return showJoins(chat, (action === 'auto' ? 'Автоприём включён. ' : '') + 'Принято: ' + ok + (left ? ', осталось: ' + left : '') + (failed ? '. Telegram отказал: проверь право бота приглашать участников.' : '') + '\n\n');
+}
+
+async function adminButton(chat, action, target) {
+  if (!adminOn(chat)) { pending.set(chat, { mode: 'code' }); return say(chat, 'Введи пароль админ-панели одним сообщением.'); }
+  pending.delete(chat);
+  if (action === 'exit') { botAdmins.delete(chat); return say(chat, 'Вышел из админ-панели.'); }
+  if (action === 'bonus' || action === 'draws') { settings[action] = settings[action] === false; dirty = true; return showAdmin(chat, 'Готово ✓'); }
+  if (action === 'stats') {
+    const all = Object.values(wallet);
+    return showAdmin(chat, 'Участников: ' + all.length + '\nПолучают бонус каждый час: ' + all.filter(w => w.next).length + '\nЗаблокировано: ' + Object.keys(wallet).filter(isBanned).length + '\nГрупп с розыгрышами: ' + Object.keys(groups).length + '\nВсего валюты на балансах: ' + all.reduce((a, w) => a + w.coins, 0));
+  }
+  if (action === 'top') {
+    const top = Object.entries(wallet).sort((a, b) => b[1].coins - a[1].coins).slice(0, 15);
+    return showAdmin(chat, top.length ? top.map(([id, w], i) => (i + 1) + '. ' + nick(w) + ' (' + id + '): ' + w.coins).join('\n') : 'Пока никого нет.');
+  }
+  if (action === 'joins') return showJoins(chat);
+  if (action === 'accept' || action === 'auto') return joinAction(chat, action, String(target));
+  if (action === 'find') { pending.set(chat, { mode: 'find' }); return say(chat, 'Пришли ID или @ник игрока.'); }
+  if (target) {
+    if (!Object.hasOwn(wallet, target)) return showAdmin(chat, 'Игрок не найден.');
+    const w = wallet[target];
+    if (action === 'set') { pending.set(chat, { mode: 'set', target }); return say(chat, 'Пришли новый баланс числом.'); }
+    if (action === 'add') w.coins += 10;
+    if (action === 'sub') w.coins = Math.max(0, w.coins - 10);
+    if (action === 'ban' && target !== OWNER_ID) w.banned = true;
+    if (action === 'unban') { delete w.banned; if (users[target]) delete users[target].banned; }
+    dirty = true;
+    return showPlayer(chat, target, 'Готово ✓\n\n');
+  }
+  return showAdmin(chat);
+}
+async function adminText(m, chat, step) { // ответ на вопрос админ-панели
+  const text = (m.text || '').trim(), now = Date.now();
+  if (step.mode === 'code') {
+    await api('deleteMessage', { chat_id: chat, message_id: m.message_id }).catch(() => {}); // пароль не остаётся в переписке
+    const f = botFails.get(chat);
+    botStrangers = botStrangers.filter(t => now - t < HOUR);
+    if ((f && f.n >= 5 && now - f.t < LOCK) || (chat !== OWNER_ID && botStrangers.length >= 30)) { pending.delete(chat); return say(chat, 'Слишком много попыток. Подожди 15 минут.'); }
+    if (!crypto.timingSafeEqual(sha_(text), BOT_ADMIN_HASH)) {
+      botFails.set(chat, { n: f && now - f.t < LOCK ? f.n + 1 : 1, t: now });
+      if (chat !== OWNER_ID) botStrangers.push(now);
+      return say(chat, 'Неверный пароль. Попробуй ещё раз или нажми /start.');
+    }
+    botFails.delete(chat); pending.delete(chat); botAdmins.set(chat, now + HOUR);
+    return showAdmin(chat, 'Пароль принят ✓');
+  }
+  if (!adminOn(chat)) { pending.delete(chat); return say(chat, 'Вход устарел. Нажми /start.'); }
+  if (step.mode === 'find') {
+    const q = text.replace(/^@/, '').toLowerCase();
+    const id = Object.hasOwn(wallet, q) ? q : Object.keys(wallet).find(k => wallet[k].username.toLowerCase() === q);
+    if (!id) return say(chat, 'Не нашёл. Игрок должен хотя бы раз написать боту или в группе. Пришли другой ID или /start.');
+    pending.delete(chat); return showPlayer(chat, id);
+  }
+  if (!/^\d{1,9}$/.test(text)) return say(chat, 'Нужно целое число от 0.');
+  pending.delete(chat); wallet[step.target].coins = Number(text); dirty = true;
+  return showPlayer(chat, step.target, 'Готово ✓\n\n');
+}
+async function botButton(q) {
+  await api('answerCallbackQuery', { callback_query_id: q.id }).catch(() => {});
+  if (!q.message || q.message.chat.type !== 'private') return;
+  const chat = String(q.from.id);
+  purse(q.from); dirty = true;
+  if (isBanned(chat)) return say(chat, 'Вы заблокированы ⛔');
+  const [, a, action, target] = q.data.split(':');
+  if (a === 'out') return say(chat, 'Вывод в разработке 🛠');
+  if (a === 'bonus') return say(chat, waitText(subscribe(chat)) + ' За раз приходит ' + BONUS + ' очков бонусной валюты.');
+  if (a === 'admin') return adminButton(chat, 'menu');
+  if (a === 'a') return adminButton(chat, action, target);
+}
+async function botPrivate(m) { // true = сообщение обработано
+  const chat = String(m.chat.id), text = m.text || '', step = pending.get(chat);
+  purse(m.from); dirty = true;
+  if (isBanned(chat)) { await say(chat, 'Вы заблокированы ⛔'); return true; }
+  if (/^\/stop\b/.test(text)) { pending.delete(chat); delete wallet[chat].next; await say(chat, 'Рассылка бонуса отключена. Чтобы включить, нажми «Получить бонус».', { reply_markup: menu() }); return true; }
+  const start = /^\/(start|balance|support)\b/.test(text);
+  if (!start && step) { await adminText(m, chat, step); return true; }
+  if (!start && SUPPORT && support.waiting[chat]) return false; // это обращение в поддержку
+  pending.delete(chat);
+  const left = subscribe(chat);
+  const info = card(m.from) + '\n\n' + waitText(left) + '\n\nДобавь меня в группу и сделай админом: за общение участники получают бонусную валюту.';
+  const w = wallet[chat];
+  if (/^\/start\b/.test(text)) await sendPicture(chat, () => banner.welcome(nick(w), chat, w.coins), html(info), { reply_markup: menu() });
+  else await say(chat, info, { reply_markup: menu() });
+  return true;
+}
+let paying = false;
+async function payBonus() {
+  if (paying || settings.bonus === false) return;
+  paying = true;
+  try {
+    const due = Object.keys(wallet).filter(id => wallet[id].next && wallet[id].next <= Date.now()).slice(0, 20); // не больше 20 за раз
+    for (const id of due) {
+      const w = wallet[id];
+      w.next = Date.now() + BONUS_EVERY; dirty = true; // после простоя начисляется один бонус, а не все пропущенные
+      if (isBanned(id)) continue;
+      w.coins += BONUS;
+      try { await sendBanner(id, [nick(w)], BONUS, 'ежечасный бонус', '🎁 Вам начислено ' + BONUS + ' очков бонусной валюты.\nБаланс: ' + w.coins, { reply_markup: menu() }); }
+      catch (e) {
+        if (/blocked|deactivated|chat not found/i.test(e.message)) { w.coins -= BONUS; delete w.next; } // бота заблокировали: больше не шлём
+        console.error('Бонус для ' + id + ':', e.message);
+      }
+    }
+  } finally { paying = false; }
+}
+
+function card(f) {
+  const w = purse(f); dirty = true;
+  return 'Ник: ' + (w.username ? '@' + w.username : w.name) + '\nID: ' + f.id + '\nБаланс: ' + w.coins + ' бонусной валюты';
+}
+async function isAdmin(chat, fresh) {
+  const c = adminCache.get(chat);
+  if (!fresh && c && Date.now() - c.t < 5 * 60000) return c.ok;
+  let ok = false;
+  try { ok = ['administrator', 'creator'].includes((await api('getChatMember', { chat_id: chat, user_id: BOT_ID })).status); }
+  catch (e) { console.error('Группа ' + chat + ':', e.message); }
+  adminCache.set(chat, { ok, t: Date.now() });
+  return ok;
+}
+function myStatus(up) { // бота добавили, сделали админом или убрали
+  const chat = String(up.chat.id), ok = ['administrator', 'creator'].includes(up.new_chat_member.status);
+  adminCache.set(chat, { ok, t: Date.now() });
+  if (ok) room(up.chat); else { delete groups[chat]; delete joins[chat]; }
+  dirty = true;
+}
+async function onGroup(m) {
+  const f = m.from, chat = String(m.chat.id), now = Date.now();
+  // боты, анонимные админы и посты каналов не участвуют; старые сообщения после перезапуска тоже
+  if (!f || f.is_bot || m.sender_chat || now / 1000 - m.date > 120) return;
+  if (m.new_chat_members || m.left_chat_member || m.pinned_message) return; // служебные сообщения
+  if (!(await isAdmin(chat))) return;
+  room(m.chat);
+  const command = /^\/(start|balance)(@(\w+))?(\s|$)/i.exec(m.text || '');
+  if (command) {
+    if (command[3] && botName && command[3].toLowerCase() !== botName.toLowerCase()) return;
+    if (now - (commandAt.get(chat + ':' + f.id) || 0) < 15000) return;
+    commandAt.set(chat + ':' + f.id, now);
+    return say(chat, card(f), { reply_parameters: { message_id: m.message_id, allow_sending_without_reply: true } });
+  }
+  if (m.text && m.text.startsWith('/')) return;
+  if (isBanned(f.id)) return;
+  purse(f);
+  const g = groups[chat] || (groups[chat] = { draws: [] });
+  DRAWS.forEach((d, i) => {
+    let w = g.draws[i];
+    if (!w || now >= w.end) { // новое окно: розыгрыш в случайный момент его второй половины
+      const len = d.every * MINUTE;
+      w = g.draws[i] = { end: now + len, at: now + len * (0.5 + 0.45 * Math.random()), done: false, ids: {} };
+    }
+    if (!w.done) w.ids[f.id] = 1;
+  });
+  g.last = now; dirty = true;
+}
+function pick(list, n) {
+  for (let i = list.length - 1; i > 0; i--) { const j = crypto.randomInt(i + 1); [list[i], list[j]] = [list[j], list[i]]; }
+  return list.slice(0, n);
+}
+async function draw(chat, d, w) {
+  const ids = Object.keys(w.ids).filter(id => wallet[id] && !isBanned(id));
+  w.done = true; w.ids = {}; dirty = true; // сначала закрываем окно, чтобы не выдать дважды
+  if (settings.draws === false || !ids.length || !(await isAdmin(chat))) return;
+  const won = pick(ids, d.people);
+  const text = won.length === 1
+    ? '🎁 ' + mention(won[0], wallet[won[0]]) + ', спасибо за активность! Вам выпало ' + PRIZE + ' очков бонусной валюты.'
+    : '🎁 Спасибо за активность! Вам выпало по ' + PRIZE + ' очков бонусной валюты:\n' + won.map(id => '• ' + mention(id, wallet[id])).join('\n');
+  try { await sendBanner(chat, won.map(id => nick(wallet[id])), PRIZE, 'спасибо за активность', text); }
+  catch (e) { adminCache.delete(chat); return console.error('Розыгрыш в ' + chat + ':', e.message); } // не сообщили = не начисляем
+  for (const id of won) wallet[id].coins += PRIZE;
+  dirty = true;
+}
+let drawing = false;
+async function tick() {
+  if (drawing) return;
+  drawing = true;
+  try {
+    for (const [chat, g] of Object.entries(groups))
+      for (let i = 0; i < DRAWS.length; i++) {
+        const w = g.draws[i], now = Date.now();
+        if (!w || w.done || now < w.at) continue;
+        if (now >= w.end) { w.done = true; w.ids = {}; dirty = true; continue; } // сервер спал, разговор уже закончился
+        if (now - (g.last || 0) > 5 * MINUTE) continue; // чат молчит: ждём, пока снова заговорят
+        await draw(chat, DRAWS[i], w);
+      }
+  } finally { drawing = false; }
+}
+if (GROUP_BOT) ready.then(() => setInterval(() => {
+  tick().catch(e => console.error('Розыгрыш:', e.message));
+  payBonus().catch(e => console.error('Бонус:', e.message));
+}, Number(process.env.TICK_MS) || 5000));
+
 async function onUpdate(up) {
+  if (up.chat_join_request) return GROUP_BOT ? onJoin(up.chat_join_request) : undefined;
+  if (up.my_chat_member) { if (GROUP_BOT && up.my_chat_member.chat.type !== 'private') myStatus(up.my_chat_member); return; }
   const q = up.callback_query;
   if (q) {
-    if (q.data !== 'support') return;
+    if (GROUP_BOT && String(q.data).startsWith('b:')) return botButton(q);
+    if (!SUPPORT || q.data !== 'support') return;
+    if (GROUP_BOT) { if (isBanned(q.from.id)) return; pending.delete(String(q.from.id)); }
     await api('answerCallbackQuery', { callback_query_id: q.id });
     support.waiting[q.from.id] = true; dirty = true;
     return say(q.from.id, 'Напиши свой вопрос одним сообщением, и я передам его в поддержку.');
   }
   const m = up.message;
-  if (!m || m.chat.type !== 'private') return;
+  if (!m) return;
+  if (m.chat.type === 'group' || m.chat.type === 'supergroup') return GROUP_BOT ? onGroup(m) : undefined;
+  if (m.chat.type !== 'private') return;
+  const ownerReply = String(m.chat.id) === OWNER_ID && m.reply_to_message && support.replies[m.reply_to_message.message_id];
+  if (GROUP_BOT && !(SUPPORT && ownerReply) && await botPrivate(m)) return;
+  if (!SUPPORT) return;
   const chat = String(m.chat.id), text = m.text || '';
   const answerTo = chat === OWNER_ID && m.reply_to_message && support.replies[m.reply_to_message.message_id];
   if (answerTo) {
@@ -186,17 +514,17 @@ async function poll() {
   let offset = 0;
   for (;;) {
     try {
-      for (const up of await api('getUpdates', { offset, timeout: 25, allowed_updates: ['message', 'callback_query'] })) {
+      for (const up of await api('getUpdates', { offset, timeout: 25, allowed_updates: ['message', 'callback_query', 'my_chat_member', 'chat_join_request'] })) {
         offset = up.update_id + 1;
-        await onUpdate(up).catch(e => console.error('Поддержка:', e.message));
+        await onUpdate(up).catch(e => console.error('Бот:', e.message));
       }
     } catch (e) {
-      console.error('Поддержка: нет связи с Telegram:', e.message.startsWith('getUpdates') ? e.message : 'ошибка сети');
+      console.error('Бот: нет связи с Telegram:', e.message.startsWith('getUpdates') ? e.message : 'ошибка сети');
       await new Promise(ok => setTimeout(ok, 5000));
     }
   }
 }
-if (process.env.SUPPORT_BOT === '1') ready.then(poll);
+if (SUPPORT || GROUP_BOT) ready.then(poll);
 
 const shownName = u => u.nick || u.name; // ник, заданный админом, важнее имени из Telegram
 function rating(id) {
@@ -211,6 +539,196 @@ function rating(id) {
     resetIn: Math.ceil((HOUR - Date.now() % HOUR) / 1000),
     tasks: TASKS.map((t, i) => ({ title: t.title, bonus: t.bonus, level: t.level, goal: t.goal, have: Math.min(t.goal, me[t.key]), done: me.done.includes(i) }))
   };
+}
+
+// ====== Звёзды (валюта мини-приложения) и адвент-календарь ======
+// День меняется в полночь по Еревану (UTC+4). Другой пояс: ADVENT_OFFSET в часах
+const ADVENT_OFFSET = Number(process.env.ADVENT_OFFSET || 4) * HOUR;
+const REWARDS = Array.from({ length: 31 }, (_, i) => i === 30 ? 300 : i === 24 ? 100 : (i + 1) % 7 === 0 ? 50 : 10);
+const DOOR_SPINS = { 7: 1, 14: 1, 21: 1, 25: 2, 28: 1, 31: 3 }; // супер-окошки: ещё и крутки рулетки
+const MILESTONES = [[3, 0, 1], [7, 50, 0], [14, 100, 1], [21, 200, 2], [26, 300, 3]].map(([need, stars, spins]) => ({ need, stars, spins })); // за число открытых дней
+const STREAK_STEP = 2, STREAK_MAX = 20; // прибавка за каждый день подряд
+const adventSettings = () => ({ on: true, catchup: false, rewards: REWARDS, ...settings.advent });
+function today() { // ADVENT_DATE=2026-12-06 только для проверки
+  const d = process.env.ADVENT_DATE ? new Date(process.env.ADVENT_DATE + 'T12:00:00Z') : new Date(Date.now() + ADVENT_OFFSET);
+  return { year: d.getUTCFullYear(), day: d.getUTCMonth() === 11 ? d.getUTCDate() : 0 };
+}
+const openedDays = (u, year) => u.adv && u.adv.year === year ? u.adv.days : [];
+function runBefore(got, day) { let n = 0; while (got.includes(day - 1 - n)) n++; return n; } // сколько дней подряд перед этим
+function advent(id) {
+  const u = users[id], a = adventSettings(), t = today(), got = openedDays(u, t.year);
+  const season = a.on && t.day > 0;
+  const before = runBefore(got, t.day), openedToday = got.includes(t.day);
+  return {
+    season, off: !a.on, year: t.year, today: t.day, stars: u.stars || 0, opened: got.length, spins: u.spins || 0,
+    streak: t.day ? before + (openedToday ? 1 : 0) : 0,
+    streakBonus: season && !openedToday ? Math.min(before * STREAK_STEP, STREAK_MAX) : 0,
+    milestones: MILESTONES.map(m => ({ ...m, done: got.length >= m.need })),
+    nextIn: Math.ceil((86400000 - (Date.now() + ADVENT_OFFSET) % 86400000) / 1000),
+    days: a.rewards.map((reward, i) => {
+      const day = i + 1;
+      const state = got.includes(day) ? 'opened' : !season || day > t.day ? 'locked' : day === t.day ? 'today' : a.catchup ? 'late' : 'missed';
+      return { day, state, reward: state === 'locked' ? null : reward, spins: DOOR_SPINS[day] || 0 }; // будущие звёзды не видны заранее
+    })
+  };
+}
+async function openDay(id, day) {
+  const state = advent(id), cell = Number.isInteger(day) && state.days[day - 1];
+  if (!cell || !state.season) return [409, { error: 'closed' }];
+  if (cell.state !== 'today' && cell.state !== 'late') return [409, { error: cell.state }];
+  const u = users[id]; // между проверкой и начислением нет ожиданий: дважды один день не получить
+  const bonus = cell.state === 'today' ? state.streakBonus : 0;
+  u.adv = { year: state.year, days: [...openedDays(u, state.year), day] };
+  const milestone = MILESTONES.find(m => m.need === u.adv.days.length) || null;
+  const got = cell.reward + bonus + (milestone ? milestone.stars : 0), gotSpins = cell.spins + (milestone ? milestone.spins : 0);
+  u.stars = (u.stars || 0) + got;
+  if (gotSpins) u.spins = (u.spins || 0) + gotSpins;
+  dirty = true; await save();
+  return [200, { ...advent(id), got, base: cell.reward, bonus, milestone, gotSpins }];
+}
+async function editAdvent(b) {
+  const a = { ...settings.advent };
+  if (typeof b.on === 'boolean') a.on = b.on;
+  if (typeof b.catchup === 'boolean') a.catchup = b.catchup;
+  if (b.rewards !== undefined) {
+    if (!Array.isArray(b.rewards) || b.rewards.length !== 31 || !b.rewards.every(n => Number.isInteger(n) && n >= 0 && n <= 1e6)) return [400, { error: 'bad rewards' }];
+    a.rewards = b.rewards;
+  }
+  settings.advent = a; dirty = true; await save();
+  return [200, adventSettings()];
+}
+
+// ====== Рулетка: крутят только внутренние звёзды, купить или вывести их нельзя ======
+const PRIZES = [[5, 0, 220], [20, 0, 150], [0, 0, 240], [40, 0, 80], [10, 0, 200], [100, 0, 35], [0, 1, 70], [300, 0, 5]].map(([stars, spins, w]) => ({ stars, spins, w })); // шанс w из 1000
+const MIN_COST = 16; // дешевле нельзя: в среднем крутка возвращает около 15 звёзд, и их можно было бы накручивать
+const wheelSettings = () => ({ on: true, daily: true, cost: 20, ...settings.wheel });
+const dayKey = () => process.env.ADVENT_DATE || new Date(Date.now() + ADVENT_OFFSET).toISOString().slice(0, 10);
+function wheel(id) {
+  const u = users[id], w = wheelSettings();
+  return {
+    on: w.on, cost: w.cost, daily: w.daily, free: w.daily && u.free !== dayKey(), spins: u.spins || 0, stars: u.stars || 0,
+    nextIn: Math.ceil((86400000 - (Date.now() + ADVENT_OFFSET) % 86400000) / 1000),
+    prizes: PRIZES.map(p => ({ stars: p.stars, spins: p.spins, chance: p.w / 10 }))
+  };
+}
+async function spin(id, pay) {
+  const u = users[id], w = wheel(id);
+  if (!w.on) return [409, { error: 'off' }];
+  let kind; // сначала бесплатная на сегодня, потом накопленные, и только по согласию за звёзды
+  if (w.free) { u.free = dayKey(); kind = 'free'; }
+  else if (w.spins > 0) { u.spins--; kind = 'bonus'; }
+  else if (pay !== true) return [409, { error: 'pay' }];
+  else if (w.stars < w.cost) return [409, { error: 'poor' }];
+  else { u.stars -= w.cost; kind = 'paid'; }
+  let roll = crypto.randomInt(1000), index = 0;
+  while (roll >= PRIZES[index].w) roll -= PRIZES[index++].w;
+  const prize = PRIZES[index]; // приз выбирает только сервер
+  if (prize.stars) u.stars = (u.stars || 0) + prize.stars;
+  if (prize.spins) u.spins = (u.spins || 0) + prize.spins;
+  dirty = true; await save();
+  return [200, { ...wheel(id), index, kind, prize: { stars: prize.stars, spins: prize.spins } }];
+}
+async function editWheel(b) {
+  const w = { ...settings.wheel };
+  if (typeof b.on === 'boolean') w.on = b.on;
+  if (typeof b.daily === 'boolean') w.daily = b.daily;
+  if (b.cost !== undefined) {
+    if (!Number.isInteger(b.cost) || b.cost < MIN_COST || b.cost > 1e6) return [400, { error: 'bad cost' }];
+    w.cost = b.cost;
+  }
+  settings.wheel = w; dirty = true; await save();
+  return [200, wheelSettings()];
+}
+// ====== Мины: без ставок. Первая партия дня с призом, остальные для тренировки ======
+const CELLS = 25, BOMBS = 5, STEPS = [2, 4, 6, 9, 12, 16, 20, 25, 30, 40]; // приз за 1…10 открытых клеток
+const minesSettings = () => ({ on: true, prize: true, ...settings.mines });
+function mines(id) {
+  const u = users[id], m = minesSettings(), g = u.mines;
+  return {
+    on: m.on, prizeReady: m.prize && u.mday !== dayKey(), steps: STEPS, cells: CELLS, bombs: BOMBS, stars: u.stars || 0,
+    nextIn: Math.ceil((86400000 - (Date.now() + ADVENT_OFFSET) % 86400000) / 1000),
+    game: g ? { id: g.id, prize: g.prize, opened: g.opened, status: g.status, win: g.win, mines: g.status === 'play' ? null : g.bombs } : null // мины видны только после конца партии
+  };
+}
+async function startMines(id) {
+  const u = users[id], m = mines(id);
+  if (!m.on) return [409, { error: 'off' }];
+  if (u.mines && u.mines.status === 'play') return [200, m]; // начатую партию нельзя перебросить
+  const bombs = new Set();
+  while (bombs.size < BOMBS) bombs.add(crypto.randomInt(CELLS));
+  const prize = m.prizeReady;
+  if (prize) u.mday = dayKey();
+  u.mines = { id: crypto.randomBytes(6).toString('hex'), prize, bombs: [...bombs], opened: [], status: 'play', win: 0 };
+  dirty = true; if (prize) await save();
+  return [200, mines(id)];
+}
+function finishMines(u, status) {
+  const g = u.mines;
+  g.status = status;
+  g.win = status === 'won' && g.prize && g.opened.length ? STEPS[g.opened.length - 1] : 0;
+  if (g.win) u.stars = (u.stars || 0) + g.win;
+}
+async function playMines(id, b, take) {
+  const u = users[id], g = u.mines;
+  if (!minesSettings().on) return [409, { error: 'off' }];
+  if (!g || g.id !== b.game || g.status !== 'play') return [409, { error: 'no game' }];
+  if (take) {
+    if (!g.opened.length) return [409, { error: 'empty' }];
+    finishMines(u, 'won');
+  } else {
+    if (!Number.isInteger(b.cell) || b.cell < 0 || b.cell >= CELLS || g.opened.includes(b.cell)) return [400, { error: 'bad cell' }];
+    if (g.bombs.includes(b.cell)) { g.hit = b.cell; finishMines(u, 'boom'); }
+    else { g.opened.push(b.cell); if (g.opened.length >= STEPS.length) finishMines(u, 'won'); } // все ступени пройдены
+  }
+  dirty = true; if (g.win) await save();
+  return [200, { ...mines(id), hit: g.status === 'boom' ? b.cell : null }];
+}
+async function editMines(b) {
+  for (const k of ['on', 'prize']) if (typeof b[k] === 'boolean') settings.mines = { ...settings.mines, [k]: b[k] };
+  dirty = true; await save();
+  return [200, minesSettings()];
+}
+const adminState = () => ({ ...settings, advent: adventSettings(), wheel: wheelSettings(), mines: minesSettings() });
+
+// ====== Вывод звёзд в Telegram Stars: заявку проверяет и оплачивает владелец вручную ======
+const WITHDRAW_MIN = 2000, PER_TG_STAR = 40; // 2000 звёзд = 50 Telegram Stars
+const withdrawSettings = () => ({ on: true, dev: true, ...settings.withdraw }); // dev: игрок видит «в разработке», заявки копятся
+const shortList = list => list.map(({ rid, amount, tg, username, status, time }) => ({ rid, amount, tg, username, status, time }));
+function withdraw(id) {
+  const mine = payouts.filter(r => r.id === id).reverse();
+  return { on: withdrawSettings().on, dev: withdrawSettings().dev, min: WITHDRAW_MIN, rate: PER_TG_STAR, stars: users[id].stars || 0, pending: mine.some(r => r.status === 'new'), list: shortList(mine.slice(0, 10)) };
+}
+const tell = (chat, text) => say(chat, text).catch(e => console.error('Вывод, сообщение:', e.message)); // не дошло: заявка всё равно в админке
+async function requestWithdraw(id, b) {
+  const u = users[id], w = withdraw(id);
+  if (!w.on) return [409, { error: 'off' }];
+  if (!Number.isInteger(b.amount) || b.amount < WITHDRAW_MIN) return [400, { error: 'min' }];
+  const name = typeof b.username === 'string' ? b.username.trim().replace(/^@/, '') : '';
+  if (!/^[A-Za-z][A-Za-z0-9_]{3,31}$/.test(name)) return [400, { error: 'username' }];
+  if (w.pending) return [409, { error: 'pending' }];
+  const tg = Math.floor(b.amount / PER_TG_STAR), amount = tg * PER_TG_STAR; // остаток меньше одной звезды не списываем
+  if (amount > w.stars) return [409, { error: 'poor' }];
+  u.stars -= amount; // списываем сразу, при отказе вернём
+  const r = { rid: crypto.randomBytes(6).toString('hex'), id, name: shownName(u), own: u.username || '', username: name, amount, tg, status: 'new', time: Date.now() };
+  payouts.push(r);
+  while (payouts.length > 500) { const i = payouts.findIndex(x => x.status !== 'new'); if (i < 0) break; payouts.splice(i, 1); }
+  dirty = true; await save();
+  tell(OWNER_ID, '💸 Новая заявка на вывод\n' + r.name + ' (ID ' + id + ')\nОтправить: ' + tg + ' Telegram Stars на @' + name + '\nСписано: ' + amount + ' ★\nОткрой админ-панель → Выводы.');
+  return [200, withdraw(id)];
+}
+async function adminPayouts(b) {
+  for (const k of ['on', 'dev']) if (typeof b[k] === 'boolean') { settings.withdraw = { ...settings.withdraw, [k]: b[k] }; dirty = true; await save(); }
+  if (b.rid !== undefined) {
+    const r = payouts.find(x => x.rid === b.rid);
+    if (!r || (b.action !== 'paid' && b.action !== 'reject')) return [404, { error: 'no request' }];
+    if (r.status !== 'new') return [409, { error: 'done' }];
+    r.status = b.action === 'paid' ? 'paid' : 'rejected';
+    if (r.status === 'rejected' && users[r.id]) users[r.id].stars = (users[r.id].stars || 0) + r.amount;
+    dirty = true; await save();
+    tell(r.id, r.status === 'paid' ? '✅ Твоя заявка на вывод выполнена: ' + r.tg + ' Telegram Stars отправлены на @' + r.username + '.' : '❌ Заявка на вывод отклонена. ' + r.amount + ' ★ возвращены на баланс.');
+  }
+  const fresh = payouts.filter(r => r.status === 'new'), done = payouts.filter(r => r.status !== 'new').slice(-30).reverse();
+  return [200, { ...withdrawSettings(), waiting: fresh.length, items: [...fresh, ...done].map(r => ({ ...r, stars: (users[r.id] || {}).stars || 0, banned: !!(users[r.id] || {}).banned })) }];
 }
 
 const seen = new Map();
@@ -453,7 +971,7 @@ function playerList(q) {
     .sort((a, b) => !!b[1].banned - !!a[1].banned || points(b[1]) - points(a[1]));
   return {
     total: all.length, banned: all.filter(x => x[1].banned).length, found: found.length,
-    players: found.slice(0, 100).map(([k, u]) => ({ id: k, name: shownName(u), username: u.username || '', score: u.score, bonus: u.bonus || 0, invited: u.invited || 0, points: points(u), banned: !!u.banned, online: Date.now() - (seen.get(k) || 0) < 25000, owner: k === OWNER_ID }))
+    players: found.slice(0, 100).map(([k, u]) => ({ id: k, name: shownName(u), username: u.username || '', score: u.score, bonus: u.bonus || 0, invited: u.invited || 0, points: points(u), stars: u.stars || 0, spins: u.spins || 0, banned: !!u.banned, online: Date.now() - (seen.get(k) || 0) < 25000, owner: k === OWNER_ID }))
   };
 }
 async function editPlayer(b) {
@@ -464,7 +982,7 @@ async function editPlayer(b) {
     if (b.banned && pid === OWNER_ID) return [400, { error: 'owner' }];
     if (b.banned) { u.banned = true; seen.delete(pid); } else delete u.banned;
   }
-  for (const k of ['score', 'bonus'])
+  for (const k of ['score', 'bonus', 'stars', 'spins'])
     if (b[k] !== undefined) {
       if (!Number.isInteger(b[k]) || b[k] < 0 || b[k] > 1e9) return [400, { error: 'bad number' }];
       u[k] = b[k];
@@ -486,9 +1004,13 @@ async function adminRoute(path, b, id) {
     if (typeof b.on === 'boolean') settings.game = b.on;
     if (typeof b.note === 'string') settings.note = b.note.trim().slice(0, 200);
     dirty = true; await save();
-    return [200, settings];
+    return [200, adminState()];
   }
-  if (path === '/admin/state') return [200, settings];
+  if (path === '/admin/state') return [200, adminState()];
+  if (path === '/admin/advent') return editAdvent(b);
+  if (path === '/admin/wheel') return editWheel(b);
+  if (path === '/admin/payouts') return adminPayouts(b);
+  if (path === '/admin/mines') return editMines(b);
   if (path === '/admin/news') {
     const list = [...allItems(), ...Object.keys(BASE).map(k => edited({ id: k, text: BASE[k], photo: '' }))];
     return [200, { items: list.map(n => ({ id: n.id, text: n.text, photo: n.photo, hidden: !!n.hidden, edited: !!edits[n.id] })) }];
@@ -535,7 +1057,7 @@ const app = http.createServer((req, res) => {
     if (path === '/online') {
       seen.set(id, now);
       for (const [k, t] of seen) if (now - t > 25000) seen.delete(k);
-      return send(res, 200, { online: seen.size, game: settings.game, note: settings.note });
+      return send(res, 200, { online: seen.size, game: settings.game, note: settings.note, stars: u.stars || 0 });
     }
     if (path === '/pixel') {
       if (!settings.game && id !== OWNER_ID) return send(res, 503, { error: 'game off', game: false, note: settings.note });
@@ -556,6 +1078,18 @@ const app = http.createServer((req, res) => {
     }
     if (path === '/news' || path.startsWith('/news/'))
       return newsRoute(path, b, id).then(([code, body]) => send(res, code, body)).catch(e => { console.error('News:', e.message); send(res, 500, { error: 'news' }); });
+    if (path === '/advent') return send(res, 200, advent(id));
+    if (path === '/advent/open')
+      return openDay(id, b.day).then(([code, body]) => send(res, code, body)).catch(e => { console.error('Календарь:', e.message); send(res, 500, { error: 'advent' }); });
+    if (path === '/wheel') return send(res, 200, wheel(id));
+    if (path === '/wheel/spin')
+      return spin(id, b.pay).then(([code, body]) => send(res, code, body)).catch(e => { console.error('Рулетка:', e.message); send(res, 500, { error: 'wheel' }); });
+    if (path === '/mines') return send(res, 200, mines(id));
+    if (path === '/mines/start' || path === '/mines/open' || path === '/mines/take')
+      return (path === '/mines/start' ? startMines(id) : playMines(id, b, path === '/mines/take')).then(([code, body]) => send(res, code, body)).catch(e => { console.error('Мины:', e.message); send(res, 500, { error: 'mines' }); });
+    if (path === '/withdraw') return send(res, 200, withdraw(id));
+    if (path === '/withdraw/request')
+      return requestWithdraw(id, b).then(([code, body]) => send(res, code, body)).catch(e => { console.error('Вывод:', e.message); send(res, 500, { error: 'withdraw' }); });
     if (path === '/rating') {
       return send(res, 200, rating(id));
     }
