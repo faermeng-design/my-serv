@@ -4,7 +4,7 @@
 // GROUP_BOT=1 (бот в группах раздаёт бонусную валюту), BOT_ADMIN_CODE (пароль админ-панели в боте).
 const http = require('http'), crypto = require('crypto'), fs = require('fs'), banner = require('./banner');
 
-const SIZE = 500, MAX_CHARGES = 5, REGEN_MS = 60000, COLORS = 17, TOP = 100;
+const SIZE = 500, MAX_CHARGES = 5, REGEN_MS = 60000, COLORS = 36, TOP = 200;
 const TOKEN = process.env.BOT_TOKEN;
 const OWNER_ID = process.env.OWNER_ID || '8512557198';
 const DATA_FILE = process.env.DATA_FILE || 'data.json';
@@ -59,10 +59,12 @@ async function load() {
   posts = d.posts || []; stats = d.stats || {}; settings = d.settings || settings; edits = d.edits || {}; wallet = d.wallet || {}; groups = d.groups || {}; joins = d.joins || {};
 }
 // если базу прочитать не удалось, сервер не запускается, чтобы не затереть данные
-const ready = load().catch(e => { console.error('Не удалось загрузить данные:', e.message); process.exit(1); });
+const SERVERLESS = !!process.env.VERCEL;
+const ready = load().catch(e => { console.error('Не удалось загрузить данные:', e.message); if (!SERVERLESS) process.exit(1); throw e; });
 
 let dirty = false, saving = null;
 function save() {
+  if (SERVERLESS) return Promise.resolve(); // на Vercel запись делает handle с проверкой версии
   if (saving) return saving;
   if (!dirty) return Promise.resolve();
   dirty = false;
@@ -76,11 +78,11 @@ function save() {
   })().finally(() => { saving = null; });
   return saving;
 }
-ready.then(() => {
+if (!SERVERLESS) ready.then(() => {
   setInterval(save, pool || DB_URL ? Number(process.env.SAVE_MS) || 10000 : 3000);
   if (DB_URL) setInterval(() => { dirty = true; }, 6 * 3600000); // чтобы бесплатная база не засыпала
 });
-for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => ready.then(async () => { await saving; await save(); process.exit(0); }));
+if (!SERVERLESS) for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => ready.then(async () => { await saving; await save(); process.exit(0); }));
 
 // Проверка подписи Telegram: подделать чужой ID нельзя
 const secret = crypto.createHmac('sha256', 'WebAppData').update(TOKEN).digest();
@@ -103,7 +105,7 @@ function profile(tg) {
   const id = String(tg.id);
   let u = users[id];
   if (!u) {
-    u = users[id] = { score: 0, invited: 0, n: MAX_CHARGES, t: 0 };
+    u = users[id] = { score: 0, invited: 0, n: MAX_CHARGES, t: 0, joined: Date.now() };
     // пригласивший запоминается только у нового пользователя
     const m = /^ref_(\d+)$/.exec(tg.start_param);
     if (m && m[1] !== id && users[m[1]]) u.ref = m[1];
@@ -469,7 +471,7 @@ async function tick() {
       }
   } finally { drawing = false; }
 }
-if (GROUP_BOT) ready.then(() => setInterval(() => {
+if (GROUP_BOT && !SERVERLESS) ready.then(() => setInterval(() => {
   tick().catch(e => console.error('Розыгрыш:', e.message));
   payBonus().catch(e => console.error('Бонус:', e.message));
 }, Number(process.env.TICK_MS) || 5000));
@@ -524,7 +526,7 @@ async function poll() {
     }
   }
 }
-if (SUPPORT || GROUP_BOT) ready.then(poll);
+if ((SUPPORT || GROUP_BOT) && !SERVERLESS) ready.then(poll);
 
 const shownName = u => u.nick || u.name; // ник, заданный админом, важнее имени из Telegram
 function rating(id) {
@@ -534,11 +536,49 @@ function rating(id) {
   roll(me);
   return {
     bot: botName,
-    top: list.slice(0, TOP).map(([k, u, pts]) => ({ name: shownName(u), username: u.username, photo: u.photo, score: u.score, invited: u.invited || 0, points: pts, me: k === id })),
-    me: { score: me.score, invited: me.invited || 0, points: points(me), rank: rank || null },
+    top: list.slice(0, TOP).map(([k, u, pts]) => ({ id: k, banner: u.banner || null, badges: badgesOf(k, u), name: shownName(u), username: u.username, photo: u.photo, score: u.score, invited: u.invited || 0, points: pts, me: k === id })),
+    me: { score: me.score, invited: me.invited || 0, points: points(me), rank: rank || null, banner: me.banner || null, badges: badgesOf(id, me) },
     resetIn: Math.ceil((HOUR - Date.now() % HOUR) / 1000),
     tasks: TASKS.map((t, i) => ({ title: t.title, bonus: t.bonus, level: t.level, goal: t.goal, have: Math.min(t.goal, me[t.key]), done: me.done.includes(i) }))
   };
+}
+
+// ====== Профиль игрока и анимированный баннер ======
+const BADGES = ['dev', 'verified', 'star', 'vip', 'mod', 'champ', 'gift', 'fire'];
+const badgesOf = (pid, u) => [...new Set([...(String(pid) === OWNER_ID ? ['dev'] : []), ...((u && u.badges) || []).filter(x => BADGES.includes(x))])];
+const BANNERS = ['aurora', 'neon', 'fire', 'ocean', 'sunset', 'candy', 'galaxy', 'snow', 'pixels', 'matrix', 'gold', 'tg', 'xmas', 'synth', 'wave', 'cyber', 'royal', 'mint'];
+function playerCard(pid, viewer) {
+  const u = users[pid];
+  if (!u) return null;
+  const list = Object.entries(users).map(([k, x]) => [k, points(x)]).filter(x => x[1] > 0 && !users[x[0]].banned).sort((a, b) => b[1] - a[1]);
+  const i = list.findIndex(x => x[0] === pid);
+  return { id: pid, name: shownName(u), username: u.username || '', photo: u.photo || '', score: u.score, invited: u.invited || 0, points: points(u),
+    rank: i >= 0 ? i + 1 : null, joined: u.joined || 0, banner: u.banner || null, badges: badgesOf(pid, u), friends: (u.friends || []).length, friend: !!(users[viewer] && (users[viewer].friends || []).includes(pid)), me: pid === viewer };
+}
+async function setFriend(id, b) {
+  const pid = String(b.pid), u = users[id];
+  if (!Object.hasOwn(users, pid) || pid === id) return [400, { error: 'bad player' }];
+  const f = u.friends || (u.friends = []), i = f.indexOf(pid);
+  if (b.on && i < 0) { if (f.length >= 500) return [400, { error: 'limit' }]; f.push(pid); } else if (!b.on && i >= 0) f.splice(i, 1);
+  dirty = true; await save();
+  return [200, playerCard(pid, id)];
+}
+async function setBanner(id, b) {
+  const u = users[id];
+  const text = typeof b.text === 'string' ? b.text.replace(/[\u0000-\u001f<>]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40) : '';
+  if (b.banner === null || b.banner === '') { delete u.banner; delete u.bimg; }
+  else if (b.banner === 'custom') {
+    if (typeof b.image === 'string') {
+      if (b.image.length > 330000 || !/^data:image\/(jpeg|png|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(b.image)) return [400, { error: 'bad image' }];
+      u.bimg = b.image; u.banner = { id: 'custom', text, v: Date.now() };
+    } else if (u.bimg && u.banner && u.banner.id === 'custom') u.banner = { ...u.banner, text };
+    else return [400, { error: 'no image' }];
+  } else if (BANNERS.includes(b.banner)) {
+    delete u.bimg;
+    u.banner = { id: b.banner, text };
+  } else return [400, { error: 'bad banner' }];
+  dirty = true; await save();
+  return [200, playerCard(id, id)];
 }
 
 // ====== Звёзды (валюта мини-приложения) и адвент-календарь ======
@@ -691,7 +731,7 @@ async function editMines(b) {
 const adminState = () => ({ ...settings, advent: adventSettings(), wheel: wheelSettings(), mines: minesSettings() });
 
 // ====== Вывод звёзд в Telegram Stars: заявку проверяет и оплачивает владелец вручную ======
-const WITHDRAW_MIN = 2000, PER_TG_STAR = 40; // 2000 звёзд = 50 Telegram Stars
+const WITHDRAW_MIN = 5000, PER_TG_STAR = 50; // 5000 звёзд = 100 Telegram Stars
 const withdrawSettings = () => ({ on: true, dev: true, ...settings.withdraw }); // dev: игрок видит «в разработке», заявки копятся
 const shortList = list => list.map(({ rid, amount, tg, username, status, time }) => ({ rid, amount, tg, username, status, time }));
 function withdraw(id) {
@@ -784,7 +824,7 @@ async function checkContest() {
     checked = true;
   } catch (e) { console.error('Конкурс: не удалось прочитать канал:', e.message); }
 }
-ready.then(() => { checkContest(); setInterval(checkContest, Number(process.env.CHECK_MS) || 120000); });
+if (!SERVERLESS) ready.then(() => { checkContest(); setInterval(checkContest, Number(process.env.CHECK_MS) || 120000); });
 
 function send(res, code, body) {
   const text = typeof body === 'string';
@@ -821,7 +861,7 @@ async function getPhoto(pid) {
 // четыре стандартные таблички (те же тексты есть в приложении)
 const BASE = {
   b1: 'Новогоднее оформление\nСнег, гирлянды и новое главное меню.',
-  b2: 'Теперь 100 мест\nСтавь пиксели, приглашай друзей и поднимайся выше.',
+  b2: 'Теперь 200 мест\nСтавь пиксели, приглашай друзей и поднимайся выше.',
   b3: 'Обновляются каждый час\nТри уровня сложности: лёгкое, среднее и сложное.',
   b4: 'Участвуй прямо из приложения\nНовые конкурсы публикуются в нашем канале.'
 };
@@ -971,7 +1011,7 @@ function playerList(q) {
     .sort((a, b) => !!b[1].banned - !!a[1].banned || points(b[1]) - points(a[1]));
   return {
     total: all.length, banned: all.filter(x => x[1].banned).length, found: found.length,
-    players: found.slice(0, 100).map(([k, u]) => ({ id: k, name: shownName(u), username: u.username || '', score: u.score, bonus: u.bonus || 0, invited: u.invited || 0, points: points(u), stars: u.stars || 0, spins: u.spins || 0, banned: !!u.banned, online: Date.now() - (seen.get(k) || 0) < 25000, owner: k === OWNER_ID }))
+    players: found.slice(0, 200).map(([k, u]) => ({ id: k, name: shownName(u), username: u.username || '', score: u.score, bonus: u.bonus || 0, invited: u.invited || 0, points: points(u), stars: u.stars || 0, spins: u.spins || 0, banned: !!u.banned, badges: badgesOf(k, u), online: Date.now() - (seen.get(k) || 0) < 25000, owner: k === OWNER_ID }))
   };
 }
 async function editPlayer(b) {
@@ -987,6 +1027,10 @@ async function editPlayer(b) {
       if (!Number.isInteger(b[k]) || b[k] < 0 || b[k] > 1e9) return [400, { error: 'bad number' }];
       u[k] = b[k];
     }
+  if (Array.isArray(b.badges)) {
+    const bs = [...new Set(b.badges.filter(x => typeof x === 'string' && BADGES.includes(x) && x !== 'dev'))];
+    if (bs.length) u.badges = bs; else delete u.badges;
+  }
   if (typeof b.name === 'string') {
     const nick = b.name.trim().slice(0, 64);
     if (nick && nick !== u.name) u.nick = nick; else delete u.nick;
@@ -1026,9 +1070,19 @@ async function adminRoute(path, b, id) {
 const app = http.createServer((req, res) => {
   const path = req.url.split('?')[0];
   if (req.method === 'OPTIONS') return send(res, 204, '');
+  if (req.method === 'GET' && (path === '/' || path === '/index.html')) {
+    try { const page = fs.readFileSync(__dirname + '/index.html'); res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' }); return res.end(page); } catch (e) { /* нет index.html — обычный ответ ниже */ }
+  }
   if (req.method === 'GET' && path === '/board') return send(res, 200, board.join(''));
   if (req.method === 'GET' && path === '/contest') return send(res, 200, { checked: checked || !!contest, url: contest && contest.url, text: contest && contest.text });
   if (req.method === 'GET' && path === '/news') { const items = feed(); return send(res, 200, { items, base: base(items) }); }
+  const bimg = req.method === 'GET' && /^\/bimg\/(\d{1,20})$/.exec(path);
+  if (bimg) {
+    const bu = users[bimg[1]], m = bu && bu.bimg && /^data:(image\/[a-z]+);base64,(.+)$/.exec(bu.bimg);
+    if (!m) return send(res, 404, { error: 'not found' });
+    res.writeHead(200, { 'Content-Type': m[1], 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'public, max-age=3600' });
+    return res.end(Buffer.from(m[2], 'base64'));
+  }
   const photo = req.method === 'GET' && /^\/photo\/(\d{1,10})$/.exec(path);
   if (photo) {
     const pid = Number(photo[1]);
@@ -1041,7 +1095,7 @@ const app = http.createServer((req, res) => {
   }
   if (req.method !== 'POST') return send(res, 404, { error: 'not found' });
   let raw = '';
-  const limit = ['/news/add', '/admin/news/add', '/admin/news/save'].includes(path) ? 750000 : 10000; // с фото запрос больше
+  const limit = ['/news/add', '/admin/news/add', '/admin/news/save'].includes(path) ? 750000 : path === '/profile/banner' ? 450000 : 10000; // с фото запрос больше
   req.on('data', c => { raw += c; if (raw.length > limit) req.destroy(); });
   req.on('end', () => {
     let b;
@@ -1090,6 +1144,14 @@ const app = http.createServer((req, res) => {
     if (path === '/withdraw') return send(res, 200, withdraw(id));
     if (path === '/withdraw/request')
       return requestWithdraw(id, b).then(([code, body]) => send(res, code, body)).catch(e => { console.error('Вывод:', e.message); send(res, 500, { error: 'withdraw' }); });
+    if (path === '/profile') {
+      const card = typeof b.pid === 'string' || typeof b.pid === 'number' ? playerCard(String(b.pid), id) : null;
+      return card ? send(res, 200, card) : send(res, 404, { error: 'no player' });
+    }
+    if (path === '/friend')
+      return setFriend(id, b).then(([code, body]) => send(res, code, body)).catch(e => { console.error('Друзья:', e.message); send(res, 500, { error: 'friend' }); });
+    if (path === '/profile/banner')
+      return setBanner(id, b).then(([code, body]) => send(res, code, body)).catch(e => { console.error('Баннер:', e.message); send(res, 500, { error: 'banner' }); });
     if (path === '/rating') {
       return send(res, 200, rating(id));
     }
@@ -1101,4 +1163,81 @@ const app = http.createServer((req, res) => {
     send(res, 404, { error: 'not found' });
   });
 });
-ready.then(() => app.listen(process.env.PORT || 3000, () => console.log('Telegyou server запущен')));
+if (!SERVERLESS) ready.then(() => app.listen(process.env.PORT || 3000, () => console.log('Telegyou server запущен')));
+// Vercel: память между вызовами не живёт, поэтому каждый запрос читает состояние из базы и сохраняет его с проверкой версии.
+// Если другой вызов успел записать раньше, запрос просто выполняется заново на свежих данных.
+const { Readable } = require('stream');
+let queue = Promise.resolve(), lastCheck = 0, ver = null, fresh = false;
+async function loadVer() {
+  fresh = false;
+  const rows = await readRows();
+  if (!rows.length) { fresh = true; ver = null; return; }
+  const d = rows[0].data;
+  if (typeof d.board !== 'string' || d.board.length !== SIZE * SIZE) throw new Error('в базе повреждённое поле');
+  board = d.board.split(''); users = d.users; payouts = d.payouts || []; contest = d.contest || null;
+  closedAt = d.closedAt || 0; support = d.support || support; news = d.news || [];
+  posts = d.posts || []; stats = d.stats || {}; settings = d.settings || settings; edits = d.edits || {}; wallet = d.wallet || {}; groups = d.groups || {}; joins = d.joins || {};
+  ver = d.ver == null ? null : d.ver;
+}
+async function saveVer() { // true, если запись прошла; false, если базу уже изменили
+  const next = (ver || 0) + 1;
+  const data = { board: board.join(''), users, payouts, contest, closedAt, support, news, posts, stats, settings, edits, wallet, groups, joins, ver: next };
+  if (pool) {
+    const r = await pool.query(fresh ? 'insert into telegyou_state (id, data) values (1, $1) on conflict (id) do nothing' : "update telegyou_state set data = $1, updated_at = now() where id = 1 and coalesce(data->>'ver','') = $2", fresh ? [JSON.stringify(data)] : [JSON.stringify(data), ver == null ? '' : String(ver)]);
+    return r.rowCount === 1;
+  }
+  if (fresh) {
+    const r = await db('?on_conflict=id&columns=id', { method: 'POST', headers: { Prefer: 'resolution=ignore-duplicates,return=representation' }, body: JSON.stringify({ id: 1, data, updated_at: new Date().toISOString() }) });
+    return (await r.json()).length === 1;
+  }
+  const r = await db('?id=eq.1&data->>ver=' + (ver == null ? 'is.null' : 'eq.' + ver), { method: 'PATCH', headers: { Prefer: 'return=representation' }, body: JSON.stringify({ data, updated_at: new Date().toISOString() }) });
+  return (await r.json()).length === 1;
+}
+function readBody(req) {
+  return new Promise((ok, no) => {
+    const parts = []; let n = 0;
+    req.on('data', c => { n += c.length; if (n > 800000) { req.destroy(); no(new Error('большой запрос')); } else parts.push(c); });
+    req.on('end', () => ok(Buffer.concat(parts)));
+    req.on('error', no);
+  });
+}
+function handle(req, res) {
+  const run = async () => {
+    await ready;
+    if (!pool && !DB_URL) throw new Error('нет базы: задай SUPABASE_URL и SUPABASE_KEY');
+    const body = await readBody(req);
+    for (let attempt = 0; attempt < 8; attempt++) {
+      await loadVer();
+      if (Date.now() - lastCheck > (Number(process.env.CHECK_MS) || 120000)) {
+        lastCheck = Date.now();
+        await Promise.race([checkContest(), new Promise(ok => setTimeout(ok, 5000))]);
+      }
+      const fake = Readable.from(body.length ? [body] : []);
+      fake.method = req.method; fake.url = req.url; fake.headers = req.headers;
+      const cap = { status: 200, headers: {}, chunks: [] };
+      const out = new Promise(ok => {
+        cap.writeHead = (c, h) => { cap.status = c; Object.assign(cap.headers, h || {}); return cap; };
+        cap.setHeader = (k, v) => { cap.headers[k] = v; };
+        cap.write = c => { cap.chunks.push(Buffer.from(c)); return true; };
+        cap.end = c => { if (c) cap.chunks.push(Buffer.from(c)); ok(); };
+        cap.on = () => cap; cap.once = () => cap; cap.removeListener = () => cap; cap.emit = () => false;
+        Object.defineProperty(cap, 'headersSent', { get: () => false });
+        cap.destroy = () => ok();
+      });
+      app.emit('request', fake, cap);
+      await out;
+      await new Promise(ok => setTimeout(ok, 30)); // обработчики успевают дописать состояние
+      if (dirty) {
+        dirty = false;
+        if (!(await saveVer())) continue; // базу изменили раньше: повторяем на свежих данных
+      }
+      res.writeHead(cap.status, cap.headers); res.end(Buffer.concat(cap.chunks));
+      return;
+    }
+    send(res, 503, { error: 'busy' });
+  };
+  const p = queue.then(run, run).catch(e => { console.error('Vercel:', e.message); if (!res.headersSent) send(res, 500, { error: 'server' }); });
+  queue = p;
+  return p;
+}
+module.exports = handle;

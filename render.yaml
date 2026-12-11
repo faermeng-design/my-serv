@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: telegyou-api
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: node server.js
+    healthCheckPath: /board
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: SUPABASE_URL
+        value: https://kaizmjisavfdpwpfmcym.supabase.co
+      - key: SUPABASE_KEY
+        sync: false
+      - key: OWNER_ID
+        value: "8512557198"
+      - key: ADMIN_CODE
+        sync: false
