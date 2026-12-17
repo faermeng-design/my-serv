@@ -122,24 +122,124 @@ function loginNote(id, u) {
 }
 
 // ====== Эмодзи на поле за звёзды: 10 наклеек, не чаще одной в минуту ======
-const STICKERS = [['👻', 15], ['💀', 20], ['🤡', 25], ['👹', 35], ['🧟', 50], ['😺', 15], ['😹', 20], ['😻', 25], ['🙀', 35], ['😼', 50]];
-let STICKER_CD = 60000; const STICKER_MAX = 500;
-const stickerList = () => settings.stickers || (settings.stickers = []);
-const stickersView = id => ({ list: stickerList(), prices: STICKERS.map(([e, p]) => ({ e, p })), next: Math.max(0, (users[id].stk || 0) + STICKER_CD - Date.now()), stars: users[id].stars || 0 });
+// 10 мем-стикеров: [название, цена]. На поле одновременно не больше 10, каждый живёт час
+const STICKERS = [['Кот в шоке', 15], ['Ржака', 20], ['Фейспалм', 25], ['Ору', 35], ['GG', 50], ['ЛОЛ', 15], ['Красавчик', 20], ['Хомяк грустит', 25], ['Лайк', 35], ['Огонь', 50]];
+let STICKER_CD = 60000; const STICKER_MAX = 10, STICKER_TTL = 3600000;
+const stickerList = () => {
+  const l = settings.stickers || (settings.stickers = []), old = Date.now() - STICKER_TTL;
+  if (l.some(s => s.t < old)) { settings.stickers = l.filter(s => s.t >= old); dirty = true; }
+  return settings.stickers;
+};
+const stickersView = id => ({ list: stickerList(), max: STICKER_MAX, ttl: STICKER_TTL, prices: STICKERS.map(([e, p]) => ({ e, p })), next: Math.max(0, (users[id].stk || 0) + STICKER_CD - Date.now()), stars: users[id].stars || 0 });
 async function placeSticker(id, b) {
   const u = users[id], now = Date.now(), i = Number(b.i), inside = v => Number.isInteger(v) && v >= 0 && v < SIZE;
   if (!settings.game && id !== OWNER_ID) return [503, { error: 'game off' }];
   if (!inside(b.x) || !inside(b.y) || !Number.isInteger(i) || i < 0 || i >= STICKERS.length) return [400, { error: 'bad sticker' }];
   if (now - (u.stk || 0) < STICKER_CD) return [429, { error: 'cooldown', next: (u.stk || 0) + STICKER_CD - now }];
-  const price = STICKERS[i][1];
+  const price = STICKERS[i][1], list = stickerList();
+  if (list.length >= STICKER_MAX) return [409, { error: 'full', free: Math.max(0, Math.min(...list.map(s => s.t)) + STICKER_TTL - now) }];
   if ((u.stars || 0) < price) return [409, { error: 'poor' }];
   u.stars -= price; u.stk = now;
-  const list = stickerList(); list.push({ x: b.x, y: b.y, i, by: id, t: now });
-  if (list.length > STICKER_MAX) list.splice(0, list.length - STICKER_MAX);
+  list.push({ x: b.x, y: b.y, i, by: id, t: now });
   dirty = true; await save();
-  notify(id, STICKERS[i][0] + ' Эмодзи размещено на поле (' + b.x + ', ' + b.y + ') за ' + price + ' ★. Следующее — через минуту.', true);
+  notify(id, '🖼 Стикер «' + STICKERS[i][0] + '» на поле (' + b.x + ', ' + b.y + ') за ' + price + ' ★. Провисит час, следующий — через минуту.', true);
   return [200, stickersView(id)];
 }
+
+
+// ===== Бэкапы данных игроков: 5 копий в той же таблице (номера -1…-5), копия «до восстановления» — номер -9 =====
+const BK_SLOTS = 5, BK_AUTO = 24 * 3600000;
+const bkList = () => settings.backups || (settings.backups = []);
+function snapshot() { return { board: board.join(''), users, payouts, contest, closedAt, support, news, posts, stats, settings, edits, wallet, groups, joins }; }
+async function putRow(id, data) {
+  try { return await putRow1(id, data); } catch (e) { console.error('Бэкап, повтор:', e.message); await new Promise(r => setTimeout(r, 800)); return putRow1(id, data); }
+}
+async function putRow1(id, data) {
+  if (pool) await pool.query('insert into telegyou_state (id, data) values ($1, $2) on conflict (id) do update set data = excluded.data, updated_at = now()', [id, JSON.stringify(data)]);
+  else if (DB_URL) await db('?on_conflict=id', { method: 'POST', headers: { Prefer: 'resolution=merge-duplicates,return=minimal' }, body: JSON.stringify({ id, data, updated_at: new Date().toISOString() }) });
+  else fs.writeFileSync(DATA_FILE + '.backup' + id, JSON.stringify(data));
+}
+async function getRow(id) {
+  if (pool) { const r = (await pool.query('select data from telegyou_state where id = $1', [id])).rows[0]; return r ? r.data : null; }
+  if (DB_URL) { const r = (await (await db('?id=eq.' + id + '&select=data')).json())[0]; return r ? r.data : null; }
+  const f = DATA_FILE + '.backup' + id; return fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, 'utf8')) : null;
+}
+function bkSummary() { const all = Object.values(users); return { users: all.length, stars: all.reduce((a, u) => a + (Number(u.stars) || 0), 0), gifts: all.reduce((a, u) => a + (u.gifts || []).length, 0) }; }
+const bkView = () => ({ list: bkList().slice().sort((a, b) => b.at - a.at), slots: BK_SLOTS, auto: BK_AUTO, last: Math.max(0, ...bkList().map(b => b.at)) });
+async function makeBackup(note, by) {
+  const list = bkList(), used = new Set(list.map(b => b.slot));
+  let slot = -1; for (let k = 1; k <= BK_SLOTS; k++) if (!used.has(-k)) { slot = -k; break; }
+  if (used.size >= BK_SLOTS) { const old = list.filter(b => b.slot !== -9).sort((a, b) => a.at - b.at)[0]; slot = old.slot; list.splice(list.indexOf(old), 1); }
+  const meta = { slot, at: Date.now(), note: String(note || '').slice(0, 80), by: by || 'auto', ...bkSummary() };
+  list.push(meta); await putRow(slot, { ...snapshot(), backupMeta: meta }); dirty = true; await save();
+  return meta;
+}
+async function restoreBackup(slot) {
+  const d = await getRow(slot);
+  if (!d || typeof d.board !== 'string' || d.board.length !== SIZE * SIZE || !d.users) return [404, { error: 'no backup' }];
+  const keep = bkList().filter(b => b.slot !== -9), safety = { slot: -9, at: Date.now(), note: 'Копия перед восстановлением', by: 'auto', ...bkSummary() };
+  await putRow(-9, { ...snapshot(), backupMeta: safety });
+  board = d.board.split(''); users = d.users; payouts = d.payouts || []; contest = d.contest || null; closedAt = d.closedAt || 0; support = d.support || support; news = d.news || [];
+  posts = d.posts || []; stats = d.stats || {}; settings = d.settings || settings; edits = d.edits || {}; wallet = d.wallet || {}; groups = d.groups || {}; joins = d.joins || {};
+  settings.backups = keep.concat([safety]); applyCfg(); dirty = true; await save();
+  return [200, { ok: true, restored: slot, ...bkView() }];
+}
+// бэкап файлом владельцу в бота
+async function sendBackupData(d, caption, name) {
+  const form = new FormData();
+  form.append('chat_id', OWNER_ID); form.append('caption', caption.slice(0, 1000));
+  form.append('document', new Blob([Buffer.from(JSON.stringify(d), 'utf8')], { type: 'application/json' }), name);
+  const r = await (await fetch(TG_API + 'sendDocument', { method: 'POST', body: form, signal: AbortSignal.timeout(90000) })).json();
+  if (!r.ok) throw new Error('sendDocument: ' + r.description);
+}
+async function bkSend(slot) {
+  const d = slot === 'now' ? snapshot() : await getRow(slot);
+  if (!d) return [404, { error: 'no backup' }];
+  const m = d.backupMeta || { at: Date.now(), note: 'Текущие данные', ...bkSummary() }, day = new Date(m.at + 5 * 3600000).toISOString().slice(0, 16).replace('T', ' ');
+  await sendBackupData(d, '💾 Бэкап Telegyou · ' + day + (m.note ? ' · ' + m.note : '') + '\n👥 игроков: ' + Object.keys(d.users || {}).length + '\n\nЗагрузить обратно: Coder → Бэкапы → «Загрузить свой бэкап».', 'telegyou-backup-' + day.replace(/[ :]/g, '-') + '.json');
+  return [200, { ok: true }];
+}
+// свой бэкап из файла: проверка, копия 🛟 текущих данных, затем замена
+async function bkUpload(b) {
+  const d = b.data;
+  if (b.confirm !== true) return [400, { error: 'confirm' }];
+  if (!d || typeof d !== 'object' || typeof d.board !== 'string' || d.board.length !== SIZE * SIZE || !/^[0-9a-z]+$/.test(d.board) || !d.users || typeof d.users !== 'object' || Array.isArray(d.users)) return [400, { error: 'bad file' }];
+  const n = Object.keys(d.users).length;
+  if (!n) return [400, { error: 'no users' }];
+  const slot = -8; await putRow(slot, { ...d, backupMeta: { slot, at: Date.now(), note: 'Загружен из файла', by: 'admin' } });
+  const res = await restoreBackup(slot);
+  if (res[0] !== 200) return res;
+  const list = bkList().filter(x => x.slot !== slot); list.push({ slot, at: Date.now(), note: 'Загружен из файла', by: 'admin', ...bkSummary() }); settings.backups = list; dirty = true; await save();
+  notify(OWNER_ID, '📥 Загружен бэкап из файла: ' + n + ' игроков. Прежние данные сохранены в копию 🛟.');
+  return [200, { ok: true, users: n, ...bkView() }];
+}
+// ===== Реф-ссылки владельца: кто пришёл по ссылке =====
+const srcLinks = () => settings.srcLinks || (settings.srcLinks = []);
+function refLink(param) { return botName ? 'https://t.me/' + botName + '?startapp=' + param : ''; }
+function refPeople(match) {
+  const day = Date.now() - 24 * 3600000, list = Object.entries(users).filter(([, u]) => match(u)).sort((a, b) => (b[1].joined || 0) - (a[1].joined || 0));
+  return { total: list.length, today: list.filter(([, u]) => (u.joined || 0) > day).length, active: list.filter(([, u]) => (u.score || 0) > 0).length,
+    list: list.slice(0, 200).map(([k, u]) => ({ id: k, name: shownName(u), username: u.username || '', joined: u.joined || 0, score: u.score || 0, stars: u.stars || 0, last: u.lastIn || 0, banned: !!u.banned })) };
+}
+function refsView(tag) {
+  const own = refPeople(u => u.ref === OWNER_ID);
+  const srcs = srcLinks().map(x => { const p = refPeople(u => u.src === x.tag); return { tag: x.tag, label: x.label, at: x.at, link: refLink('src_' + x.tag), total: p.total, today: p.today }; });
+  const out = { bot: botName || '', link: refLink('ref_' + OWNER_ID), own: { total: own.total, today: own.today, active: own.active }, srcs, all: Object.keys(users).length };
+  out.view = tag && tag !== 'own' ? { tag, ...refPeople(u => u.src === tag) } : { tag: 'own', ...own };
+  return out;
+}
+async function refSrc(b) {
+  const list = srcLinks();
+  if (b.del) { const i = list.findIndex(x => x.tag === b.del); if (i >= 0) list.splice(i, 1); dirty = true; await save(); return [200, refsView()]; }
+  const label = String(b.label || '').replace(/[<>]/g, '').trim().slice(0, 40); if (!label) return [400, { error: 'label' }];
+  if (list.length >= 30) return [409, { error: 'too many' }];
+  let tag = String(b.tag || label).toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 20);
+  if (!tag) tag = 'l' + Date.now().toString(36); if (list.some(x => x.tag === tag)) tag = (tag + '_' + Date.now().toString(36)).slice(0, 24);
+  list.push({ tag, label, at: Date.now() }); dirty = true; await save();
+  return [200, refsView(tag)];
+}
+
+async function autoBackup() { if (Date.now() - (bkView().last || 0) > BK_AUTO) await makeBackup('Авто: раз в сутки', 'auto'); }
 
 // ====== Тапалка «Хомик»: 🐹 — очки только для рейтинга, потратить их нельзя ======
 const TAP = { per: 25, max: 2500, regen: 15, rate: 15 }; // за тап, макс. энергия, энергия в секунду, тапов в секунду максимум
@@ -189,13 +289,13 @@ async function eventStop(b) {
 }
 
 // ===== Техподдержка: игрок пишет обращение, оно попадает в админ-панель (Coder → Поддержка) =====
-const SUP_TOPICS = ['Звёзды и покупки', 'Ошибка в игре', 'Подарки и рынок', 'Клубы', 'Жалоба на игрока', 'Предложение', 'Другое'];
+const SUP_TOPICS = ['Звёзды и покупки', 'Ошибка в игре', 'Подарки и рынок', 'Жалоба на игрока', 'Предложение', 'Другое'];
 const SUP_STATUS = ['new', 'work', 'answered', 'closed'];
 const tickets = () => settings.tickets || (settings.tickets = []);
 const supText = v => String(v || '').replace(/\s+$/g, '').slice(0, 1000);
 function supView(t, admin) {
   const u = users[t.uid] || {};
-  return { id: t.id, topic: t.topic, status: t.status, t: t.t, upd: t.upd, msgs: t.msgs, unread: admin ? !!t.ua : !!t.uu,
+  return { id: t.id, topic: t.topic, status: t.status, t: t.t, upd: t.upd, msgs: t.msgs, via: t.via || '', unread: admin ? !!t.ua : !!t.uu,
     ...(admin ? { uid: t.uid, name: shownName(u), username: u.username || '', stars: u.stars || 0 } : {}) };
 }
 function supList(id) { return { topics: SUP_TOPICS, list: tickets().filter(t => t.uid === id).sort((a, b) => b.upd - a.upd).slice(0, 30).map(t => supView(t)) }; }
@@ -206,7 +306,7 @@ async function supNew(id, b) {
   if (text.trim().length < 5) return [400, { error: 'short' }];
   if (now - (u.supT || 0) < 60000) return [429, { error: 'cooldown', next: (u.supT || 0) + 60000 - now }];
   if (tickets().filter(t => t.uid === id && t.status !== 'closed').length >= 3) return [409, { error: 'too many' }];
-  const list = tickets(), tk = { id: (settings.ticketN = (settings.ticketN || 0) + 1), uid: id, topic: b.topic, status: 'new', t: now, upd: now, ua: true, msgs: [{ from: 'user', text, t: now }] };
+  const list = tickets(), tk = { id: (settings.ticketN = (settings.ticketN || 0) + 1), uid: id, topic: b.topic, status: 'new', t: now, upd: now, ua: true, msgs: [{ from: 'user', text, t: now }], ...(b.via === 'ai' ? { via: 'ai' } : {}) };
   list.push(tk); if (list.length > 2000) list.splice(0, list.length - 2000);
   u.supT = now; dirty = true; await save();
   say(OWNER_ID, `🛟 Новое обращение №${tk.id} · ${tk.topic}\nОт: ${shownName(u)}${u.username ? ' @' + u.username : ''} (ID ${id})\n\n${text.slice(0, 600)}\n\nОтветить: Coder → Поддержка`).catch(() => {});
@@ -280,8 +380,11 @@ function profile(tg) {
   if (!u) {
     u = users[id] = { score: 0, invited: 0, n: MAX_CHARGES, t: 0, joined: Date.now() };
     // пригласивший запоминается только у нового пользователя
-    const m = /^ref_(\d+)$/.exec(tg.start_param);
+    const pr = settings.pendRef || {}, sp = tg.start_param || (pr[id] && Date.now() - pr[id].t < 30 * 86400000 ? pr[id].p : '');
+    if (pr[id]) { delete pr[id]; dirty = true; }
+    const m = /^ref_(\d+)$/.exec(sp);
     if (m && m[1] !== id && users[m[1]]) u.ref = m[1];
+    const sm = /^src_([a-z0-9_]{1,24})$/i.exec(sp); if (sm) u.src = sm[1].toLowerCase(); // метка ссылки владельца
   }
   u.name = [tg.first_name, tg.last_name].filter(Boolean).join(' ').slice(0, 64) || 'Игрок';
   u.username = tg.username || '';
@@ -314,16 +417,22 @@ function points(u) {
   return u.score + 10 * (u.invited || 0) + (u.bonus || 0);
 }
 
-let botName = process.env.BOT_USERNAME || '';
+let botName = (process.env.BOT_USERNAME || '').replace(/^@/, ''), botAsk = 0;
 async function findBotName() {
-  if (botName) return;
+  if (botName) return botName;
+  if (typeof settings === 'object' && settings && settings.botName) { botName = settings.botName; return botName; }
+  if (Date.now() - botAsk < 20000) return '';
+  botAsk = Date.now();
   try {
-    const r = await (await fetch('https://api.telegram.org/bot' + TOKEN + '/getMe', { signal: AbortSignal.timeout(10000) })).json();
-    if (!r.ok) throw new Error();
+    const r = await (await fetch('https://api.telegram.org/bot' + TOKEN + '/getMe', { signal: AbortSignal.timeout(8000) })).json();
+    if (!r.ok) throw new Error(r.description || 'getMe');
     botName = r.result.username;
-  } catch { setTimeout(findBotName, 60000); console.error('Не удалось узнать имя бота, повторю через минуту'); }
+    if (settings && settings.botName !== botName) { settings.botName = botName; dirty = true; }
+  } catch (e) { if (!SERVERLESS_BOT) setTimeout(findBotName, 60000); console.error('Не удалось узнать имя бота:', e.message); }
+  return botName;
 }
-findBotName();
+const SERVERLESS_BOT = !!process.env.VERCEL;
+setTimeout(findBotName, 0);
 
 // Поддержка в боте. Включается SUPPORT_BOT=1, только если у бота нет другого кода, который читает сообщения
 const TG_API = (process.env.TG_API || 'https://api.telegram.org') + '/bot' + TOKEN + '/';
@@ -666,6 +775,9 @@ async function onUpdate(up) {
   if (!m) return;
   if (m.chat.type === 'group' || m.chat.type === 'supergroup') return GROUP_BOT ? onGroup(m) : undefined;
   if (m.chat.type !== 'private') return;
+  // /start ref_123 или /start src_tiktok: запомним, кто пригласил, до первого входа в мини-апп
+  { const pm = /^\/start\s+((?:ref|src)_[a-z0-9_]{1,30})/i.exec(m.text || ''), cid = String(m.chat.id);
+    if (pm && !users[cid]) { const pr = settings.pendRef || (settings.pendRef = {}); pr[cid] = { p: pm[1], t: Date.now() }; const ks = Object.keys(pr); if (ks.length > 5000) delete pr[ks[0]]; dirty = true; await save(); } }
   const wm = /^\/world(@\w+)?(?:\s+([\s\S]+))?$/i.exec(m.text || '');
   if (wm && users[String(m.chat.id)]) {
     if (!wm[2]) { const last = ((settings.world || {}).m || []).slice(-10); return say(m.chat.id, last.length ? '🌍 Мировой чат:\n' + last.map(x => html(x.n) + ': ' + html(x.x)).join('\n') + '\n\nНаписать: /world текст' : 'В мировом чате пока тихо. Напиши: /world текст', { parse_mode: 'HTML' }); }
@@ -715,7 +827,7 @@ if ((SUPPORT || GROUP_BOT) && !SERVERLESS) ready.then(poll);
 
 const shownName = u => u.nick || u.name; // ник, заданный админом, важнее имени из Telegram
 function rating(id) {
-  const list = Object.entries(users).map(([k, u]) => [k, u, points(u)]).filter(x => x[2] > 0 && !x[1].banned)
+  const list = Object.entries(users).map(([k, u]) => [k, u, points(u)]).filter(x => !x[1].banned && (x[2] > 0 || x[1].score > 0 || x[1].name || x[1].nick))
     .sort((a, b) => b[2] - a[2] || shownName(a[1]).localeCompare(shownName(b[1])));
   const rank = list.findIndex(([k]) => k === id) + 1, me = users[id];
   roll(me);
@@ -760,7 +872,7 @@ async function setBanner(id, b) {
       u.bimg = b.image; u.banner = { id: 'custom', text, v: Date.now() };
     } else if (u.bimg && u.banner && u.banner.id === 'custom') u.banner = { ...u.banner, text };
     else return [400, { error: 'no image' }];
-  } else if (BANNERS.includes(b.banner)) {
+  } else if (BANNERS.includes(b.banner) || /^d\d{1,2}$/.test(b.banner)) { // dN — баннеры нового дизайна
     delete u.bimg;
     u.banner = { id: b.banner, text };
   } else return [400, { error: 'bad banner' }];
@@ -1182,7 +1294,13 @@ async function streakRemind() {
   }
   if (any) { dirty = true; await save(); }
 }
-async function ticks() { await auctionSettle(); await clubWeekly(); await streakRemind(); await sendBackup(false).catch(e => console.error('Копия:', e.message)); }
+// Клубы удалены полностью: один раз стираем все клубы, участников и заявки (прежние данные остаются в бэкапах)
+function wipeClubs() {
+  if (settings.clubsGone) return false;
+  delete settings.clubs; for (const u of Object.values(users)) { delete u.club; delete u.clubReq; delete u.clubReqs; }
+  settings.clubsGone = Date.now(); dirty = true; return true;
+}
+async function ticks() { if (wipeClubs()) await save(); try { onlTick(); } catch (e) {} await autoBackup().catch(e => console.error('Бэкап:', e.message)); await auctionSettle(); await streakRemind(); await sendBackup(false).catch(e => console.error('Копия:', e.message)); }
 if (!SERVERLESS) ready.then(() => setInterval(() => ticks().catch(e => console.error('Тик:', e.message)), 60000));
 function userStats(id) {
   const u = users[id], t = ust(u), gl = u.gifts || [];
@@ -1385,7 +1503,7 @@ function listings(viewer) { // подарки игроков, выставлен
   const out = [];
   for (const [pid, u] of Object.entries(users)) {
     if (u.banned) continue;
-    for (const g of u.gifts || []) if (g.sale) out.push({ ...g, price: g.sale, seller: pid, sname: shownName(u), own: pid === viewer });
+    for (const g of u.gifts || []) if (g.sale) out.push({ ...g, price: g.sale, seller: pid, sname: shownName(u), suser: u.username || '', own: pid === viewer });
   }
   return out.sort((a, b) => a.price - b.price || a.no - b.no).slice(0, 200);
 }
@@ -1502,7 +1620,7 @@ let BOX_COST = Number(process.env.BOX_COST) || 1000;
 // [название, звёзды, крутки, подарок, шанс из 1000, редкость 0..5, пиксели, очки рейтинга]
 // шансы: 15 000 ★ — 10 %, пусто — 35 %. Средний выигрыш выше цены бокса — цену можно поднять через BOX_COST
 const BOX_PRIZES = [['100 ★', 100, 0, 0, 150, 0, 0, 0], ['+50 пикселей', 0, 0, 0, 100, 0, 50, 0], ['+100 очков', 0, 0, 0, 80, 1, 0, 100], ['500 ★', 500, 0, 0, 80, 1, 0, 0], ['3 крутки', 0, 3, 0, 60, 1, 0, 0],
-  ['1 000 ★', 1000, 0, 0, 40, 2, 0, 0], ['5 000 ★', 5000, 0, 0, 20, 3, 0, 0], ['Коллекционный подарок', 0, 0, 1, 20, 4, 0, 0], ['15 000 ★', 15000, 0, 0, 100, 5, 0, 0], ['Пусто', 0, 0, 0, 350, 0, 0, 0]];
+  ['1 000 ★', 1000, 0, 0, 40, 2, 0, 0], ['5 000 ★', 5000, 0, 0, 20, 3, 0, 0], ['Коллекционный подарок', 0, 0, 1, 20, 4, 0, 0], ['15 000 ★', 15000, 0, 0, 50, 5, 0, 0], ['Пусто', 0, 0, 0, 400, 0, 0, 0]];
 const boxFeed = () => settings.boxFeed || (settings.boxFeed = []);
 // ===== Coder: настройки мини-аппа из админ-панели =====
 // [ключ, раздел, подпись, мин, макс, по умолчанию]. Значения хранятся в settings.cfg, по умолчанию берутся из кода
@@ -1510,7 +1628,7 @@ const CFG_DEF = [
   ['charges', 'Пиксели', 'Зарядов пикселей', 1, 100, MAX_CHARGES],
   ['regen', 'Пиксели', 'Секунд на один заряд', 5, 3600, REGEN_MS / 1000],
   ['stickerCd', 'Эмодзи', 'Пауза между эмодзи, сек', 0, 3600, STICKER_CD / 1000],
-  ...STICKERS.map(([e, p], i) => ['st' + i, 'Эмодзи', 'Цена ' + e + ', ★', 1, 100000, p]),
+  ...STICKERS.map(([e, p], i) => ['st' + i, 'Стикеры', 'Цена «' + e + '», ★', 1, 100000, p]),
   ['tapPer', 'Хомик', 'Хомков за тап', 1, 100000, TAP.per],
   ['tapMax', 'Хомик', 'Максимум энергии', 10, 1000000, TAP.max],
   ['tapRegen', 'Хомик', 'Энергии в секунду', 1, 100000, TAP.regen],
@@ -1534,8 +1652,12 @@ function applyCfg() {
   if (evOn('ham2')) TAP.per *= 2;
   if (evOn('stk')) STICKERS.forEach(s => { s[1] = Math.max(1, Math.ceil(s[1] / 2)); });
   if (evOn('box')) BOX_PRIZES.forEach(p => { if (p[0] === 'Пусто') p[4] = 0; else if (p[5] >= 3 && p[5] < 5) p[4] *= 2; }); // 15 000 ★ не трогаем — экономика
+  // 15 000 ★ — всегда ровно BOX_JACK_PCT% (и в ивенты тоже), самый редкий приз
+  const J = BOX_PRIZES.find(p => p[1] === 15000);
+  if (J) { const rest = BOX_PRIZES.reduce((a, p) => a + (p === J ? 0 : p[4]), 0); J[4] = rest > 0 ? Math.max(1, Math.round(rest * BOX_JACK_PCT / (100 - BOX_JACK_PCT))) : 0; }
 }
-const cfgView = () => ({ items: CFG_DEF.map(([k, sec, label, min, max, def]) => ({ k, sec, label, min, max, def, val: cfgVal(k) })), boxChances: BOX_PRIZES.map(p => ({ name: p[0], chance: Math.round(p[4] / boxTotal() * 1000) / 10 })) });
+const BOX_JACK_PCT = 5;
+const cfgView = () => ({ items: CFG_DEF.filter(([k]) => !/^club/.test(k) && k !== 'bw' + BOX_PRIZES.findIndex(p => p[1] === 15000)).map(([k, sec, label, min, max, def]) => ({ k, sec, label, min, max, def, val: cfgVal(k) })), jackPct: BOX_JACK_PCT, boxChances: BOX_PRIZES.map(p => ({ name: p[0], chance: Math.round(p[4] / boxTotal() * 1000) / 10 })) });
 async function editCfg(b) {
   if (b.reset === true) { delete settings.cfg; applyCfg(); dirty = true; await save(); return [200, cfgView()]; }
   const set = b.set && typeof b.set === 'object' ? b.set : {}, next = { ...(settings.cfg || {}) };
@@ -1557,9 +1679,24 @@ function adminStats() {
     newDay: all.filter(u => (u.joined || 0) > day).length, activeDay: all.filter(u => (u.lastIn || 0) > day).length,
     support: tickets().filter(t => t.status !== 'closed').length, supportNew: tickets().filter(t => t.ua).length,
     stars: sum('stars'), spins: sum('spins'), ham: sum('ham'), gifts: all.reduce((a, u) => a + (u.gifts || []).length, 0),
-    clubs: Object.keys((settings.clubs || {}).list || {}).length, boxOpens: boxFeed().length, game: settings.game !== false,
-    lastCast: settings.lastCast || null,
+    boxOpens: boxFeed().length, game: settings.game !== false,
+    lastCast: settings.lastCast || null, onl: (settings.onl || []).slice(-144), feed: adminFeed(),
   };
+}
+// онлайн за сутки: точка раз в 10 минут
+function onlTick() {
+  const o = settings.onl || (settings.onl = []), now = Date.now(), n = [...seen.values()].filter(t => now - t < 60000).length;
+  if (!o.length || now - o[o.length - 1][0] >= 10 * 60000) { o.push([now, n]); while (o.length > 144) o.shift(); dirty = true; }
+}
+// последние события: бокс, новые игроки, поддержка, жалобы, промокоды
+function adminFeed() {
+  const ev = [], nm = pid => users[pid] ? shownName(users[pid]) : String(pid);
+  for (const x of boxFeed().slice(-15)) ev.push({ t: x.t, e: '🎁', title: x.name + ' выбил «' + x.prize + '»', sub: 'Бокс' });
+  for (const [k, u] of Object.entries(users)) if (u.joined && Date.now() - u.joined < 7 * 86400000) ev.push({ t: u.joined, e: '👋', title: shownName(u) + (u.username ? ' @' + u.username : '') + ' — новый игрок', sub: u.src ? 'по ссылке «' + u.src + '»' : u.ref ? 'по приглашению' : 'Новые игроки' });
+  for (const t of tickets()) ev.push({ t: t.t || t.upd || 0, e: '🛟', title: 'Обращение №' + t.id + ' · ' + t.topic, sub: 'Поддержка · ' + nm(t.uid) });
+  for (const r of Object.values(reportStore().list)) if (r.status === 'open') ev.push({ t: r.created, e: '🚩', title: 'Жалоба на ' + nm(r.pid), sub: 'Жалобы · от ' + nm(r.from) });
+  for (const p of Object.values(promoStore())) for (const x of p.uses.slice(-5)) ev.push({ t: x.t, e: '🎟', title: x.name + ' ввёл ' + p.code, sub: 'Промокоды' });
+  return ev.filter(x => x.t).sort((a, b) => b.t - a.t).slice(0, 15);
 }
 let casting = false;
 async function broadcast(b) { // рассылка всем игрокам через бота
@@ -1718,8 +1855,8 @@ async function editAdvent(b) {
 }
 
 // ====== Рулетка: крутят только внутренние звёзды, купить или вывести их нельзя ======
-const PRIZES = [[5, 0, 220], [20, 0, 150], [0, 0, 240], [40, 0, 80], [10, 0, 200], [100, 0, 35], [0, 1, 70], [300, 0, 5]].map(([stars, spins, w]) => ({ stars, spins, w })); // шанс w из 1000
-const MIN_COST = 16; // дешевле нельзя: в среднем крутка возвращает около 15 звёзд, и их можно было бы накручивать
+const PRIZES = [[5, 0, 220], [20, 0, 150], [0, 0, 240], [40, 0, 80], [10, 0, 200], [100, 0, 35], [0, 3, 70], [300, 0, 5]].map(([stars, spins, w]) => ({ stars, spins, w })); // шанс w из 1000
+const MIN_COST = 20; // дешевле нельзя: в среднем крутка возвращает около 15 звёзд, и их можно было бы накручивать
 const wheelSettings = () => ({ on: true, daily: true, cost: 20, ...settings.wheel });
 const dayKey = () => process.env.ADVENT_DATE || new Date(Date.now() + ADVENT_OFFSET).toISOString().slice(0, 10);
 function wheel(id) {
@@ -1745,7 +1882,7 @@ async function spin(id, pay) {
   if (prize.stars) u.stars = (u.stars || 0) + prize.stars;
   if (prize.spins) u.spins = (u.spins || 0) + prize.spins;
   dirty = true; await save();
-  if (prize.stars || prize.spins) notify(id, '🎰 Рулетка: ' + [prize.stars ? '+' + prize.stars + ' ★' : '', prize.spins ? '+' + prize.spins + ' крутка' : ''].filter(Boolean).join(' и ') + '. Зачислено на баланс.', prize.stars < 100);
+  if (prize.stars || prize.spins) notify(id, '🎰 Рулетка: ' + [prize.stars ? '+' + prize.stars + ' ★' : '', prize.spins ? '+' + prize.spins + ' крутки' : ''].filter(Boolean).join(' и ') + '. Зачислено на баланс.', prize.stars < 100);
   return [200, { ...wheel(id), index, kind, prize: { stars: prize.stars, spins: prize.spins } }];
 }
 async function editWheel(b) {
@@ -2141,6 +2278,14 @@ async function adminRoute(path, b, id) {
   if (path === '/admin/events') return [200, { ...eventsView(), defs: EVENTS, all: evList().slice(-20).reverse().map(e => ({ ...e, ...EVENTS[e.type] })) }];
   if (path === '/admin/events/start') return eventStart(b);
   if (path === '/admin/events/stop') return eventStop(b);
+  if (path === '/admin/refs') { await findBotName(); return [200, refsView(typeof b.tag === 'string' ? b.tag : '')]; }
+  if (path === '/admin/refs/src') { await findBotName(); return refSrc(b); }
+  if (path === '/admin/backup') return [200, bkView()];
+  if (path === '/admin/backup/make') return makeBackup(b.note, 'admin').then(m => [200, { made: m, ...bkView() }]);
+  if (path === '/admin/backup/restore') { if (b.confirm !== true || !Number.isInteger(b.slot)) return [400, { error: 'confirm' }]; return restoreBackup(b.slot); }
+  if (path === '/admin/backup/send') return bkSend(b.slot === 'now' ? 'now' : Number(b.slot));
+  if (path === '/admin/backup/upload') return bkUpload(b);
+  if (path === '/admin/backup/download') { if (!Number.isInteger(b.slot)) return [400, { error: 'slot' }]; return getRow(b.slot).then(d => d ? [200, d] : [404, { error: 'no backup' }]); }
   if (path === '/admin/support/open') return supAdmin(b, 'open');
   if (path === '/admin/support/reply') return supAdmin(b, 'reply');
   if (path === '/admin/support/status') return supAdmin(b, 'status');
@@ -2167,8 +2312,7 @@ async function adminRoute(path, b, id) {
   if (path === '/admin/market/item') return adminMarketItem(b);
   if (path === '/admin/promos') return [200, adminPromos()];
   if (path === '/admin/promo') return adminPromo(b);
-  if (path === '/admin/clubs') return [200, adminClubs(b.q)];
-  if (path === '/admin/club') return adminClub(b);
+  if (path === '/admin/clubs' || path === '/admin/club') return [410, { error: 'removed' }];
   if (path === '/admin/news') {
     const list = [...allItems(), ...Object.keys(BASE).map(k => edited({ id: k, text: BASE[k], photo: '' }))];
     return [200, { items: list.map(n => ({ id: n.id, text: n.text, photo: n.photo, hidden: !!n.hidden, edited: !!edits[n.id] })) }];
@@ -2240,7 +2384,7 @@ const app = http.createServer((req, res) => {
   }
   if (req.method !== 'POST') return send(res, 404, { error: 'not found' });
   let raw = '';
-  const limit = ['/news/add', '/admin/news/add', '/admin/news/save'].includes(path) ? 750000 : path === '/profile/banner' ? 450000 : 10000; // с фото запрос больше
+  const limit = path === '/admin/backup/upload' ? 25000000 : ['/news/add', '/admin/news/add', '/admin/news/save'].includes(path) ? 750000 : path === '/profile/banner' ? 450000 : 10000; // с фото запрос больше, свой бэкап — до 25 МБ
   req.on('data', c => { raw += c; if (raw.length > limit) req.destroy(); });
   req.on('end', () => {
     let b;
@@ -2251,7 +2395,7 @@ const app = http.createServer((req, res) => {
     // заблокированный игрок не может ничего
     if (u.banned && id !== OWNER_ID) return send(res, 403, { error: 'banned', banned: true });
     if (path.startsWith('/admin/'))
-      return adminRoute(path, b, id).then(([code, body]) => send(res, code, body)).catch(e => { console.error('Админка:', e.message); send(res, 500, { error: 'admin' }); });
+      return adminRoute(path, b, id).then(([code, body]) => send(res, code, body)).catch(e => { console.error('Админка:', path, e.message); send(res, 500, { error: 'admin', detail: String(e.message || e).slice(0, 180) }); });
 
     if (path === '/online') {
       seen.set(id, now);
@@ -2296,11 +2440,11 @@ const app = http.createServer((req, res) => {
       else return send(res, 400, { error: 'bad image' });
       dirty = true; return save().then(() => send(res, 200, { ava: u.ava || 0 }));
     }
-    if (path === '/ref') return send(res, 200, refView(id));
+    if (path === '/ref') return (botName ? Promise.resolve() : findBotName()).then(() => send(res, 200, { ...refView(id), bot: botName || '' }));
     if (path === '/report') return sendReport(id, b).then(([code, body]) => send(res, code, body)).catch(() => send(res, 500, { error: 'report' }));
     if (path === '/daily') return send(res, 200, dqView(id));
     if (path === '/daily/claim') return dqClaim(id, b).then(([code, body]) => send(res, code, body)).catch(() => send(res, 500, { error: 'daily' }));
-    if (path === '/clubs/top') return send(res, 200, clubTop(id));
+    if (path === '/clubs/top' || path === '/clubs' || path.startsWith('/club/')) return send(res, 410, { error: 'removed' }); // клубы удалены
     if (path === '/stats') return send(res, 200, userStats(id));
     if (path === '/auction/bid') return auctionBid(id, b).then(([code, body]) => send(res, code, body)).catch(() => send(res, 500, { error: 'auction' }));
     if (path.startsWith('/trade/')) return tradeAct(id, path, b).then(([code, body]) => send(res, code, body)).catch(() => send(res, 500, { error: 'trade' }));
@@ -2310,8 +2454,6 @@ const app = http.createServer((req, res) => {
       return chatAct(id, path, b).then(([code, body]) => send(res, code, body)).catch(e => { console.error('Чат:', e.message); send(res, 500, { error: 'chat' }); });
     if (path === '/promo')
       return usePromo(id, b).then(([code, body]) => send(res, code, body)).catch(e => { console.error('Промокод:', e.message); send(res, 500, { error: 'promo' }); });
-    if (path === '/clubs' || path.startsWith('/club/'))
-      return clubAct(id, path, b).then(([code, body]) => send(res, code, body)).catch(e => { console.error('Клубы:', e.message); send(res, 500, { error: 'club' }); });
     if (path === '/market') return send(res, 200, marketView(id));
     if (path === '/box') return send(res, 200, boxView(id));
     if (path === '/box/open') return openBox(id).then(([code, body]) => send(res, code, body)).catch(e => { console.error('Бокс:', e.message); send(res, 500, { error: 'box' }); });
@@ -2347,7 +2489,7 @@ const app = http.createServer((req, res) => {
     if (path === '/ham/exchange') { if (b.stars === undefined) return send(res, 200, hamxView(id)); return hamExchange(id, b).then(([code, body]) => send(res, code, body)).catch(() => send(res, 500, { error: 'exchange' })); }
     if (path === '/tap/hit') { const [code, body] = doTap(id, b); return send(res, code, body); }
     if (path === '/rating') {
-      return send(res, 200, rating(id));
+      return (botName ? Promise.resolve() : findBotName()).then(() => send(res, 200, rating(id)));
     }
     if (path === '/clear') {
       if (id !== OWNER_ID) return send(res, 403, { error: 'owner only' });
@@ -2390,7 +2532,7 @@ async function saveVer() { // true, если запись прошла; false, �
 function readBody(req) {
   return new Promise((ok, no) => {
     const parts = []; let n = 0;
-    req.on('data', c => { n += c.length; if (n > 800000) { req.destroy(); no(new Error('большой запрос')); } else parts.push(c); });
+    req.on('data', c => { n += c.length; if (n > (String(req.url).indexOf('/admin/backup/upload') >= 0 ? 25000000 : 800000)) { req.destroy(); no(new Error('большой запрос')); } else parts.push(c); });
     req.on('end', () => ok(Buffer.concat(parts)));
     req.on('error', no);
   });
