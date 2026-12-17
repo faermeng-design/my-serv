@@ -2,13 +2,10 @@
   "functions": {
     "api/index.js": {
       "maxDuration": 60,
-      "includeFiles": "{index.html,board.txt,banner.js,banner/**,anim/**}"
+      "includeFiles": "{index.html,board.txt,banner.js,banner/**}"
     }
   },
   "rewrites": [
-    {
-      "source": "/(.*)",
-      "destination": "/api/index"
-    }
+    { "source": "/(.*)", "destination": "/api/index" }
   ]
 }

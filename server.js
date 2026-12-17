@@ -49,17 +49,10 @@ async function readRows() {
   await pool.query('create table if not exists telegyou_state (id int primary key, data jsonb not null, updated_at timestamptz not null default now())');
   return (await pool.query('select data from telegyou_state where id = 1')).rows;
 }
-const LOADINFO = { from: 'none', at: 0, err: '' };
-// какой ключ Supabase: нужен секретный (service_role / sb_secret). С публичным (anon / publishable) база отдаёт пустоту
-const KEY_ROLE = (() => { if (!DB_KEY) return pool ? 'postgres' : 'нет ключа'; if (/^sb_secret_/.test(DB_KEY)) return 'service (верный)'; if (/^sb_publishable_/.test(DB_KEY)) return 'publishable (НЕ ТОТ — нужен secret)';
-  try { const r = JSON.parse(Buffer.from(DB_KEY.split('.')[1], 'base64').toString()).role; return r === 'service_role' ? 'service_role (верный)' : r + ' (НЕ ТОТ — нужен service_role)'; } catch { return 'неизвестный'; } })();
-if (/НЕ ТОТ/.test(KEY_ROLE)) console.error('ВНИМАНИЕ: SUPABASE_KEY — публичный ключ. С ним сервер не видит игроков. Поставь service_role / secret ключ.');
 async function load() {
-  if (!pool && !DB_URL) { LOADINFO.from = 'file'; return; }
+  if (!pool && !DB_URL) return;
   const rows = await readRows();
-  LOADINFO.at = Date.now();
-  if (!rows.length) { LOADINFO.from = 'empty'; dirty = true; return; } // пустая база: запишем то, что есть
-  LOADINFO.from = 'base';
+  if (!rows.length) { dirty = true; return; } // пустая база: запишем то, что есть
   const d = rows[0].data;
   if (typeof d.board !== 'string' || d.board.length !== SIZE * SIZE) throw new Error('в базе повреждённое поле');
   board = d.board.split(''); users = d.users; payouts = d.payouts || []; contest = d.contest || null;
@@ -79,13 +72,6 @@ function save() {
   const data = { board: board.join(''), users, payouts, contest, closedAt, support, news, posts, stats, settings, edits, wallet, groups, joins };
   saving = (async () => {
     try {
-      // защита от обнуления: если при запуске база показалась пустой, перед первой записью проверяем ещё раз.
-      // Если там уже есть игроки — не перезаписываем их пустыми данными
-      if (LOADINFO.from === 'empty' && (pool || DB_URL)) {
-        const again = await readRows().catch(() => null);
-        if (!again || again.length) { dirty = true; console.error('СТОП: в базе есть данные, но при запуске их не удалось прочитать. Не записываю, чтобы не стереть игроков. Проверь SUPABASE_KEY (нужен service_role) и перезапусти сервер.'); return; }
-        LOADINFO.from = 'new';
-      }
       if (pool) await pool.query('insert into telegyou_state (id, data) values (1, $1) on conflict (id) do update set data = excluded.data, updated_at = now()', [JSON.stringify(data)]);
       else if (DB_URL) await db('?on_conflict=id', { method: 'POST', headers: { Prefer: 'resolution=merge-duplicates,return=minimal' }, body: JSON.stringify({ id: 1, data, updated_at: new Date().toISOString() }) });
       else { fs.writeFileSync(DATA_FILE + '.tmp', JSON.stringify(data)); fs.renameSync(DATA_FILE + '.tmp', DATA_FILE); }
@@ -127,40 +113,12 @@ function notify(id, text, silent) {
   if (u.nmute && u.nmute[noteCat(text)]) return;
   say(id, text, { parse_mode: 'HTML', disable_web_page_preview: true, disable_notification: !!silent || !!u.nquiet }).catch(() => {}); // если бот не запущен у игрока — молча пропускаем
 }
-// ===== Анимированный баннер в личку бота, когда игроку что-то выпало =====
-// mp4 из папки anim/ загружается в Telegram один раз, дальше шлётся по file_id
-const ANIM_DIR = __dirname + '/anim';
-// на Vercel баннеры отправляются только после удачного сохранения (иначе при повторе запроса пришли бы дважды)
-const ANIM_LATER = [];
-async function winAnim(id, key, text, silent) {
-  if (process.env.VERCEL && !winAnim.now) { ANIM_LATER.push([id, key, text, silent]); return; }
-  const u = users[id]; if (!u || u.notifyOff) return;
-  if (u.nmute && u.nmute[noteCat(text)]) return;
-  const ids = settings.animIds || (settings.animIds = {}), file = ANIM_DIR + '/' + key + '.mp4';
-  const extra = { caption: text, parse_mode: 'HTML', disable_notification: !!silent || !!u.nquiet };
-  if (botName) extra.reply_markup = { inline_keyboard: [[{ text: '🎮 Открыть Telegyou', url: 'https://t.me/' + botName + '?startapp' }]] };
-  try {
-    if (ids[key]) {
-      const r = await (await fetch(TG_API + 'sendAnimation', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ chat_id: id, animation: ids[key], ...extra }), signal: AbortSignal.timeout(20000) })).json();
-      if (r.ok) return;
-      if (!/file|wrong|identifier/i.test(r.description || '')) throw new Error(r.description); delete ids[key];
-    }
-    if (!fs.existsSync(file)) throw new Error('нет файла ' + key);
-    const form = new FormData();
-    form.append('chat_id', id); for (const [k, v] of Object.entries(extra)) form.append(k, typeof v === 'object' ? JSON.stringify(v) : String(v));
-    form.append('animation', new Blob([fs.readFileSync(file)], { type: 'video/mp4' }), key + '.mp4');
-    const r = await (await fetch(TG_API + 'sendAnimation', { method: 'POST', body: form, signal: AbortSignal.timeout(40000) })).json();
-    if (!r.ok) throw new Error(r.description);
-    const a = r.result.animation || r.result.document || r.result.video; if (a && a.file_id) { ids[key] = a.file_id; dirty = true; }
-  } catch (e) { if (!/blocked|chat not found|deactivated/i.test(e.message || '')) console.error('Баннер-приз:', e.message); notify(id, text, silent); }
-}
-const BOX_ANIM = { '100 ★': 'box_100', '500 ★': 'box_500', '1 000 ★': 'box_1000', '5 000 ★': 'box_5000', '15 000 ★': 'box_15000', 'Коллекционный подарок': 'box_gift', '3 крутки': 'box_spins', '+50 пикселей': 'box_pixels', '+100 очков': 'box_points' };
 function loginNote(id, u) {
   const time = new Date(Date.now() + ADVENT_OFFSET).toISOString().slice(11, 16);
   const tips = [];
   try { if (wheel(id).free) tips.push('🎰 бесплатная крутка рулетки'); } catch {}
   try { const a = advent(id); if (a.season && a.days.some(d => d.state === 'today')) tips.push('🎄 окошко адвента'); } catch {}
-  winAnim(id, 'login', '👋 <b>' + html(shownName(u)) + '</b>, вход в Telegyou в ' + time + '.' + (tips.length ? '\nТебя ждут: ' + tips.join(', ') + '.' : '') + '\n\nЕсли это был не ты — напиши в поддержку.', true).catch(() => {});
+  notify(id, '👋 <b>' + html(shownName(u)) + '</b>, вход в Telegyou в ' + time + '.' + (tips.length ? '\nТебя ждут: ' + tips.join(', ') + '.' : '') + '\n\nЕсли это был не ты — напиши в поддержку.', true);
 }
 
 // ====== Эмодзи на поле за звёзды: 10 наклеек, не чаще одной в минуту ======
@@ -289,7 +247,7 @@ function tapEnergy(u, now) { return Math.min(TAP.max, (u.en === undefined ? TAP.
 function tapTop(id) {
   const list = Object.entries(users).filter(([, x]) => (x.ham || 0) > 0 && !x.banned).sort((a, b) => b[1].ham - a[1].ham);
   const rank = list.findIndex(([k]) => k === id) + 1;
-  return { rank: rank || null, top: list.slice(0, 40).map(([k, x], i) => ({ id: k, place: i + 1, name: shownName(x), photo: photoOf(k, x), ham: x.ham, me: k === id })) };
+  return { rank: rank || null, top: list.slice(0, 20).map(([k, x], i) => ({ id: k, place: i + 1, name: shownName(x), photo: photoOf(k, x), ham: x.ham, me: k === id })) };
 }
 function tapView(id) { const u = users[id], now = Date.now(); return { ham: u.ham || 0, energy: Math.floor(tapEnergy(u, now)), ...TAP, ...tapTop(id) }; }
 
@@ -407,7 +365,7 @@ async function hamExchange(id, b) {
 function doTap(id, b) {
   const u = users[id], now = Date.now(), want = Number(b.n);
   if (!Number.isInteger(want) || want < 1 || want > 200) return [400, { error: 'bad taps' }];
-  const since = Math.max(0.2, (now - (u.tapT || now - 1000)) / 1000), allowed = Math.ceil(since * TAP.rate) + 12; // защита от автокликера (запас на быстрые тапы двумя пальцами)
+  const since = Math.max(0.2, (now - (u.tapT || now - 1000)) / 1000), allowed = Math.ceil(since * TAP.rate) + 3; // защита от автокликера
   let e = tapEnergy(u, now), n = Math.min(want, allowed, Math.floor(e / TAP.per));
   const before = tapTop(id).rank;
   u.ham = (u.ham || 0) + n * TAP.per; u.en = e - n * TAP.per; u.ent = now; u.tapT = now; dirty = true;
@@ -428,7 +386,6 @@ function profile(tg) {
     if (m && m[1] !== id && users[m[1]]) u.ref = m[1];
     const sm = /^src_([a-z0-9_]{1,24})$/i.exec(sp); if (sm) u.src = sm[1].toLowerCase(); // метка ссылки владельца
   }
-  for (const k of ['stars', 'spins', 'score', 'bonus', 'ham', 'pxb']) if (u[k] != null && typeof u[k] !== 'number') u[k] = Number(u[k]) || 0; // старые данные могли храниться строкой: тогда «+» склеивал текст
   u.name = [tg.first_name, tg.last_name].filter(Boolean).join(' ').slice(0, 64) || 'Игрок';
   u.username = tg.username || '';
   u.photo = typeof tg.photo_url === 'string' && tg.photo_url.startsWith('https://') ? tg.photo_url : '';
@@ -885,7 +842,7 @@ function rating(id) {
 
 // ====== Профиль игрока и анимированный баннер ======
 // роли: админские (галочка + подсветка ника) и роли игроков, которые выдаются в админ-панели
-const BADGES = ['owner', 'dev', 'developer', 'dev_m', 'dev_masanya', 'team', 'mod', 'legend', 'vip', 'veteran', 'verified', 'star', 'champ', 'gift', 'fire'];
+const BADGES = ['owner', 'dev', 'dev_m', 'dev_masanya', 'team', 'mod', 'legend', 'vip', 'veteran', 'verified', 'star', 'champ', 'gift', 'fire'];
 const badgesOf = (pid, u) => [...new Set([...(String(pid) === OWNER_ID ? ['dev'] : []), ...((u && u.badges) || []).filter(x => BADGES.includes(x))])];
 const BANNERS = ['lava', 'night', 'rain', 'sakura', 'deep', 'disco', 'storm', 'cosmos', 'hearts', 'starfall', 'aurora', 'neon', 'fire', 'ocean', 'sunset', 'candy', 'galaxy', 'snow', 'pixels', 'matrix', 'gold', 'tg', 'xmas', 'synth', 'wave', 'cyber', 'royal', 'mint',
   ...Array.from({ length: 24 }, (_, i) => 'meme' + (i + 1)), ...Array.from({ length: 12 }, (_, i) => 'scene' + (i + 1))]; // 24 мем-баннера и 12 анимированных сцен нового дизайна
@@ -937,7 +894,7 @@ const clubLabel = { stars: '★ звёзд', bonus: 'бонусных очков
 function notifyGrant(pid, grant) { // уведомление в бота: «ник, вам выдано …»
   const parts = Object.entries(grant).filter(([, v]) => v > 0).map(([k, v]) => '+' + v + ' ' + (clubLabel[k] || k));
   if (!parts.length || !users[pid]) return;
-  winAnim(pid, 'admin_bonus', '💎 <b>' + html(shownName(users[pid])) + '</b>, бонус от команды Telegyou: ' + parts.join(', ') + '. Уже на твоём балансе.').catch(() => {});
+  say(pid, shownName(users[pid]) + ', вам выдано: ' + parts.join(', ')).catch(() => {});
 }
 function clubMembers(c) { return c.members.filter(m => users[m]); }
 function clubBrief(c, viewer) {
@@ -1401,7 +1358,7 @@ async function sendBackup(force) {
 }
 
 // ====== Жалобы ======
-const REPORT_REASONS = { spam: 'Спам или реклама', abuse: 'Оскорбления', banner: 'Неприемлемый баннер или аватар', nick: 'Неприемлемый ник', bots: 'Накрутка, боты', scam: 'Мошенничество при обмене', cheat: 'Обман или читы', other: 'Другое' };
+const REPORT_REASONS = { spam: 'Спам или реклама', abuse: 'Оскорбления', cheat: 'Обман или читы', other: 'Другое' };
 const reportStore = () => settings.reports || (settings.reports = { next: 1, list: {} });
 function refView(id) {
   const u = users[id], list = Object.entries(users).filter(([k, x]) => x.ref === id && x.counted).sort((a, b) => b[1].joined - a[1].joined).slice(0, 30).map(([k, x]) => ({ name: shownName(x), joined: x.joined, buys: ust(x).bought }));
@@ -1465,7 +1422,6 @@ async function usePromo(id, b) {
   for (const k of ['stars', 'bonus', 'spins']) if (got[k]) u[k] = (u[k] || 0) + got[k];
   p.uses.push({ id, name: shownName(u), t: Date.now(), stars: got.stars, bonus: got.bonus, spins: got.spins, gifts: got.gifts.length });
   dirty = true; await save();
-  winAnim(id, 'promo', '🎟 <b>Промокод ' + html(p.code) + '</b> активирован: ' + [got.stars ? '+' + got.stars + ' ★' : '', got.bonus ? '+' + got.bonus + ' очков' : '', got.spins ? '+' + got.spins + ' круток' : '', got.gifts.length ? '🎁 подарок' : ''].filter(Boolean).join(', ') + '. Уже у тебя.').catch(() => {});
   return [200, { ok: true, got, stars: u.stars || 0 }];
 }
 function adminPromos() { return { list: Object.values(promoStore()).sort((a, b) => b.created - a.created).map(promoStats) }; }
@@ -1593,7 +1549,7 @@ async function buyGift(id, b) {
     (u.gifts || (u.gifts = [])).push({ ...g, got: Date.now(), paid: L.price });
     if (!u.show) u.show = g.id;
     dirty = true; await save();
-    winAnim(id, 'gift_bought', '🎁 Покупка: лимитированный подарок №' + no + ' за ' + L.price + ' ★. Он уже в твоём профиле.').catch(() => {});
+    notify(id, '🎁 Покупка: лимитированный подарок №' + no + ' за ' + L.price + ' ★. Он уже в твоём профиле.');
     return [200, { ...marketView(id), bought: g.id }];
   }
   const i = m.list.findIndex(g => g.id === b.id);
@@ -1609,7 +1565,7 @@ async function buyGift(id, b) {
   if (g.no === 1) m.first = 'sold';
   if (g.admin) m.list.splice(i, 1); else m.list.splice(i, 1, mintGift());
   dirty = true; await save();
-  winAnim(id, 'gift_bought', '🎁 Покупка: подарок №' + g.no + ' за ' + price + ' ★. Он уже в твоём профиле.').catch(() => {});
+  notify(id, '🎁 Покупка: подарок №' + g.no + ' за ' + price + ' ★. Он уже в твоём профиле.');
   return [200, { ...marketView(id), bought: g.id }];
 }
 async function buyFromPlayer(id, b, m) {
@@ -1623,7 +1579,7 @@ async function buyFromPlayer(id, b, m) {
   if ((u.stars || 0) < price) return [409, { error: 'poor' }];
   const [g] = su.gifts.splice(k, 1); delete g.sale;
   u.stars -= price; su.stars = (su.stars || 0) + Math.floor(price * (1 - SELL_FEE)); statBuy(u, price); ust(su).sold++;
-  winAnim(seller, 'gift_sold', '🤝 <b>' + html(shownName(u)) + '</b> купил твой подарок №' + g.no + ' за ' + price + ' ★. Тебе начислено ' + Math.floor(price * (1 - SELL_FEE)) + ' ★.').catch(() => {});
+  say(seller, '🎁 ' + html(shownName(u)) + ' купил твой подарок №' + g.no + ' за ' + price + ' ★. Тебе начислено ' + Math.floor(price * (1 - SELL_FEE)) + ' ★.', { parse_mode: 'HTML' }).catch(() => {});
   (u.gifts || (u.gifts = [])).push({ ...g, got: Date.now(), paid: price });
   if (!u.show) u.show = g.id;
   dirty = true; await save();
@@ -1719,7 +1675,7 @@ async function editCfg(b) {
 function adminStats() {
   const all = Object.values(users), day = Date.now() - 24 * HOUR, sum = k => all.reduce((a, u) => a + (Number(u[k]) || 0), 0);
   return {
-    users: all.length, online: [...seen.values()].filter(t => Date.now() - t < 30000).length, banned: all.filter(u => u.banned).length,
+    users: all.length, online: seen.size, banned: all.filter(u => u.banned).length,
     newDay: all.filter(u => (u.joined || 0) > day).length, activeDay: all.filter(u => (u.lastIn || 0) > day).length,
     support: tickets().filter(t => t.status !== 'closed').length, supportNew: tickets().filter(t => t.ua).length,
     stars: sum('stars'), spins: sum('spins'), ham: sum('ham'), gifts: all.reduce((a, u) => a + (u.gifts || []).length, 0),
@@ -1758,21 +1714,21 @@ async function broadcast(b) { // рассылка всем игрокам чер
 const boxTotal = () => BOX_PRIZES.reduce((a, p) => a + p[4], 0) || 1;
 const boxView = id => ({ cost: BOX_COST, stars: users[id].stars || 0, prizes: BOX_PRIZES.map((p, i) => ({ i, name: p[0], chance: Math.round(p[4] / boxTotal() * 1000) / 10, rare: p[5] })), feed: boxFeed().slice(-20).reverse() });
 async function openBox(id) {
-  const u = users[id]; u.stars = Number(u.stars) || 0;
-  if (u.stars < BOX_COST) return [409, { error: 'poor', cost: BOX_COST }];
+  const u = users[id];
+  if ((u.stars || 0) < BOX_COST) return [409, { error: 'poor', cost: BOX_COST }];
   u.stars -= BOX_COST;
   let roll = crypto.randomInt(boxTotal()), i = 0;
   while (roll >= BOX_PRIZES[i][4]) roll -= BOX_PRIZES[i++][4];
   const P = BOX_PRIZES[i]; let gift = null;
   if (P[1]) u.stars += P[1];
   if (P[2]) u.spins = (u.spins || 0) + P[2];
-  if (P[6]) u.pxb = (u.pxb || 0) + P[6]; // бонусные пиксели: ставятся на поле, когда закончились обычные заряды
+  if (P[6]) u.score = (u.score || 0) + P[6];
   if (P[7]) u.bonus = (u.bonus || 0) + P[7];
   if (P[3]) { if ((u.gifts || []).length < GIFT_LIMIT) { market(); gift = mintGift(); (u.gifts || (u.gifts = [])).push({ ...gift, got: Date.now(), paid: 0 }); if (!u.show) u.show = gift.id; } else u.stars += 5000; }
   const feed = boxFeed(); feed.push({ name: shownName(u), prize: P[0], rare: P[5], t: Date.now() }); if (feed.length > 50) feed.splice(0, feed.length - 50);
   dirty = true; await save();
-  if (P[0] !== 'Пусто' && BOX_ANIM[P[0]]) winAnim(id, BOX_ANIM[P[0]], (P[1] >= 15000 ? '👑 <b>ДЖЕКПОТ!</b> ' : '🎁 ') + '<b>' + html(shownName(u)) + '</b>, бокс: ты выбил <b>' + html(P[0]) + '</b>!' + (P[1] ? '\nЗвёзды уже на балансе.' : P[3] ? '\nПодарок уже в твоём профиле.' : ''), P[5] < 2).catch(() => {});
-  return [200, { ...boxView(id), win: i, prize: P[0], gift, pxb: u.pxb || 0 }];
+  if (P[5] >= 3 && P[0] !== 'Пусто') notify(id, '🎁 Бокс: ты выбил ' + P[0] + '!');
+  return [200, { ...boxView(id), win: i, prize: P[0], gift }];
 }
 const PIN_MAX = 3;
 const showsOf = u => (u.shows || []).map(id => (u.gifts || []).find(g => g.id === id && !g.sale)).filter(Boolean).slice(0, PIN_MAX);
@@ -1835,8 +1791,6 @@ async function editMarket(b) {
     const u = users[pid], g = mintGift();
     (u.gifts || (u.gifts = [])).push({ ...g, got: Date.now(), paid: 0 });
     if (!u.show) u.show = g.id;
-    const gm = GIFT_CATALOG.models[g.m] || { n: 'Подарок', e: '🎁' };
-    winAnim(pid, 'admin_gift', '🎁 <b>' + html(shownName(u)) + '</b>, тебе подарок от команды Telegyou: <b>' + html(gm.e + ' ' + gm.n) + ' №' + g.no + '</b>. Он уже в твоём профиле.').catch(() => {});
   }
   market(); dirty = true; await save();
   return [200, { on: m.on, price: m.price, left: m.list.length }];
@@ -1885,7 +1839,7 @@ async function openDay(id, day) {
   u.stars = (u.stars || 0) + got;
   if (gotSpins) u.spins = (u.spins || 0) + gotSpins;
   dirty = true; await save();
-  winAnim(id, 'advent', '🎄 <b>Адвент, ' + day + ' декабря</b>: +' + got + ' ★' + (gotSpins ? ' и ' + gotSpins + ' круток' : '') + (milestone ? ' (бонус за серию!)' : '') + '. Звёзды уже на балансе.').catch(() => {});
+  notify(id, '🎄 Адвент, ' + day + ' декабря: +' + got + ' ★' + (gotSpins ? ' и ' + gotSpins + ' круток' : '') + (milestone ? ' (бонус за серию!)' : '') + '. Звёзды уже на балансе.');
   return [200, { ...advent(id), got, base: cell.reward, bonus, milestone, gotSpins }];
 }
 async function editAdvent(b) {
@@ -1928,7 +1882,7 @@ async function spin(id, pay) {
   if (prize.stars) u.stars = (u.stars || 0) + prize.stars;
   if (prize.spins) u.spins = (u.spins || 0) + prize.spins;
   dirty = true; await save();
-  if (prize.stars || prize.spins) winAnim(id, prize.spins ? 'wheel_spins' : 'wheel_' + prize.stars, '🎰 <b>' + html(shownName(u)) + '</b>, рулетка: ' + [prize.stars ? '<b>+' + prize.stars + ' ★</b>' : '', prize.spins ? '<b>+' + prize.spins + ' крутки</b>' : ''].filter(Boolean).join(' и ') + '. Уже на балансе.', prize.stars < 100).catch(() => {});
+  if (prize.stars || prize.spins) notify(id, '🎰 Рулетка: ' + [prize.stars ? '+' + prize.stars + ' ★' : '', prize.spins ? '+' + prize.spins + ' крутки' : ''].filter(Boolean).join(' и ') + '. Зачислено на баланс.', prize.stars < 100);
   return [200, { ...wheel(id), index, kind, prize: { stars: prize.stars, spins: prize.spins } }];
 }
 async function editWheel(b) {
@@ -2391,12 +2345,6 @@ const app = http.createServer((req, res) => {
     return call.then(() => send(res, 200, { ok: true, webhook: q.get('off') ? 'выключен' : 'https://' + host + '/tg/…', note: q.get('off') ? 'бот снова может работать через Render' : 'бот теперь получает сообщения через этот сервер' }))
       .catch(e => send(res, 500, { error: e.message }));
   }
-  // проверка после обновления: откуда сервер взял данные и сколько игроков (без секретов)
-  if (req.method === 'GET' && path === '/status') {
-    const all = Object.values(users || {});
-    return send(res, 200, { ok: true, version: '2.0', host: SERVERLESS ? 'vercel' : 'render', db: pool ? 'postgres' : DB_URL ? 'supabase ' + DB_URL.replace(/^https?:\/\//, '').split('.')[0] : 'файл (БАЗА НЕ ПОДКЛЮЧЕНА)',
-      key: KEY_ROLE, loaded: LOADINFO.from, players: all.length, stars: all.reduce((a, u) => a + (Number(u.stars) || 0), 0), pixels: board.filter(c => c !== '0').length, bot: botName || '', owner: OWNER_ID });
-  }
   if (req.method === 'GET' && (path === '/' || path === '/index.html')) {
     try { const page = fs.readFileSync(__dirname + '/index.html', 'utf8').replace('<head>', '<head><script>window.API_SAME=1</script>'); res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' }); return res.end(page); } catch (e) { /* нет index.html — обычный ответ ниже */ }
   }
@@ -2454,7 +2402,7 @@ const app = http.createServer((req, res) => {
       const fresh = now - (u.lastIn || 0) > LOGIN_GAP; u.lastIn = now;
       if (fresh) { dirty = true; loginNote(id, u); }
       for (const [k, t] of seen) if (now - t > 25000) seen.delete(k);
-      return send(res, 200, { online: seen.size, game: settings.game, note: settings.note, stars: u.stars || 0, ham: u.ham || 0, notify: !u.notifyOff, login: fresh, support: supUnread(id), events: eventsView(), cfg: { charges: MAX_CHARGES, regen: REGEN_MS }, pxb: u.pxb || 0 });
+      return send(res, 200, { online: seen.size, game: settings.game, note: settings.note, stars: u.stars || 0, ham: u.ham || 0, notify: !u.notifyOff, login: fresh, support: supUnread(id), events: eventsView(), cfg: { charges: MAX_CHARGES, regen: REGEN_MS } });
     }
     if (path === '/pixel') {
       if (!settings.game && id !== OWNER_ID) return send(res, 503, { error: 'game off', game: false, note: settings.note });
@@ -2465,18 +2413,13 @@ const app = http.createServer((req, res) => {
       if (c !== 0) {
         if (u.n >= MAX_CHARGES || now - u.t >= REGEN_MS) { u.n = MAX_CHARGES; u.t = now; }
         // небольшой запас на задержку сети
-        if (u.n < 1 && now - u.t < REGEN_MS - 3000) {
-          if (!(u.pxb > 0)) return send(res, 429, { error: 'no charges', pxb: 0 });
-          u.pxb--; // бонусный пиксель из бокса
-        } else {
-          if (u.n < 1) { u.n = MAX_CHARGES; u.t = now; }
-          u.n--;
-        }
-        u.score++; progress(u, 'hp'); dqAdd(u, 'p');
+        if (u.n < 1 && now - u.t < REGEN_MS - 3000) return send(res, 429, { error: 'no charges' });
+        if (u.n < 1) { u.n = MAX_CHARGES; u.t = now; }
+        u.n--; u.score++; progress(u, 'hp'); dqAdd(u, 'p');
         if (u.ref && !u.counted && users[u.ref]) { users[u.ref].invited = (users[u.ref].invited || 0) + 1; progress(users[u.ref], 'hf'); u.counted = true; refReward(u.ref, id); }
       }
       board[y * SIZE + x] = c.toString(36); dirty = true;
-      return send(res, 200, { ok: true, pxb: u.pxb || 0 });
+      return send(res, 200, { ok: true });
     }
     if (path === '/news' || path.startsWith('/news/'))
       return newsRoute(path, b, id).then(([code, body]) => send(res, code, body)).catch(e => { console.error('News:', e.message); send(res, 500, { error: 'news' }); });
@@ -2564,7 +2507,6 @@ let queue = Promise.resolve(), lastTick = 0, lastCheck = 0, ver = null, fresh = 
 async function loadVer() {
   fresh = false;
   const rows = await readRows();
-  LOADINFO.from = rows.length ? 'base' : 'empty'; LOADINFO.at = Date.now();
   if (!rows.length) { fresh = true; ver = null; return; }
   const d = rows[0].data;
   if (typeof d.board !== 'string' || d.board.length !== SIZE * SIZE) throw new Error('в базе повреждённое поле');
@@ -2623,7 +2565,6 @@ function handle(req, res) {
         Object.defineProperty(cap, 'headersSent', { get: () => false });
         cap.destroy = () => ok();
       });
-      ANIM_LATER.length = 0;
       app.emit('request', fake, cap);
       await out;
       await new Promise(ok => setTimeout(ok, 30)); // обработчики успевают дописать состояние
@@ -2632,11 +2573,6 @@ function handle(req, res) {
         if (!(await saveVer())) continue; // базу изменили раньше: повторяем на свежих данных
       }
       res.writeHead(cap.status, cap.headers); res.end(Buffer.concat(cap.chunks));
-      if (ANIM_LATER.length) { // отправляем баннеры, пока функция ещё жива
-        const jobs = ANIM_LATER.splice(0); winAnim.now = true;
-        try { await Promise.race([Promise.allSettled(jobs.map(j => winAnim(...j))), new Promise(ok => setTimeout(ok, 15000))]); } finally { winAnim.now = false; }
-        if (dirty) { dirty = false; await saveVer().catch(() => {}); } // запомненный file_id
-      }
       return;
     }
     send(res, 503, { error: 'busy' });
