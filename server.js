@@ -49,10 +49,17 @@ async function readRows() {
   await pool.query('create table if not exists telegyou_state (id int primary key, data jsonb not null, updated_at timestamptz not null default now())');
   return (await pool.query('select data from telegyou_state where id = 1')).rows;
 }
+const LOADINFO = { from: 'none', at: 0, err: '' };
+// какой ключ Supabase: нужен секретный (service_role / sb_secret). С публичным (anon / publishable) база отдаёт пустоту
+const KEY_ROLE = (() => { if (!DB_KEY) return pool ? 'postgres' : 'нет ключа'; if (/^sb_secret_/.test(DB_KEY)) return 'service (верный)'; if (/^sb_publishable_/.test(DB_KEY)) return 'publishable (НЕ ТОТ — нужен secret)';
+  try { const r = JSON.parse(Buffer.from(DB_KEY.split('.')[1], 'base64').toString()).role; return r === 'service_role' ? 'service_role (верный)' : r + ' (НЕ ТОТ — нужен service_role)'; } catch { return 'неизвестный'; } })();
+if (/НЕ ТОТ/.test(KEY_ROLE)) console.error('ВНИМАНИЕ: SUPABASE_KEY — публичный ключ. С ним сервер не видит игроков. Поставь service_role / secret ключ.');
 async function load() {
-  if (!pool && !DB_URL) return;
+  if (!pool && !DB_URL) { LOADINFO.from = 'file'; return; }
   const rows = await readRows();
-  if (!rows.length) { dirty = true; return; } // пустая база: запишем то, что есть
+  LOADINFO.at = Date.now();
+  if (!rows.length) { LOADINFO.from = 'empty'; dirty = true; return; } // пустая база: запишем то, что есть
+  LOADINFO.from = 'base';
   const d = rows[0].data;
   if (typeof d.board !== 'string' || d.board.length !== SIZE * SIZE) throw new Error('в базе повреждённое поле');
   board = d.board.split(''); users = d.users; payouts = d.payouts || []; contest = d.contest || null;
@@ -72,6 +79,13 @@ function save() {
   const data = { board: board.join(''), users, payouts, contest, closedAt, support, news, posts, stats, settings, edits, wallet, groups, joins };
   saving = (async () => {
     try {
+      // защита от обнуления: если при запуске база показалась пустой, перед первой записью проверяем ещё раз.
+      // Если там уже есть игроки — не перезаписываем их пустыми данными
+      if (LOADINFO.from === 'empty' && (pool || DB_URL)) {
+        const again = await readRows().catch(() => null);
+        if (!again || again.length) { dirty = true; console.error('СТОП: в базе есть данные, но при запуске их не удалось прочитать. Не записываю, чтобы не стереть игроков. Проверь SUPABASE_KEY (нужен service_role) и перезапусти сервер.'); return; }
+        LOADINFO.from = 'new';
+      }
       if (pool) await pool.query('insert into telegyou_state (id, data) values (1, $1) on conflict (id) do update set data = excluded.data, updated_at = now()', [JSON.stringify(data)]);
       else if (DB_URL) await db('?on_conflict=id', { method: 'POST', headers: { Prefer: 'resolution=merge-duplicates,return=minimal' }, body: JSON.stringify({ id: 1, data, updated_at: new Date().toISOString() }) });
       else { fs.writeFileSync(DATA_FILE + '.tmp', JSON.stringify(data)); fs.renameSync(DATA_FILE + '.tmp', DATA_FILE); }
@@ -2377,6 +2391,12 @@ const app = http.createServer((req, res) => {
     return call.then(() => send(res, 200, { ok: true, webhook: q.get('off') ? 'выключен' : 'https://' + host + '/tg/…', note: q.get('off') ? 'бот снова может работать через Render' : 'бот теперь получает сообщения через этот сервер' }))
       .catch(e => send(res, 500, { error: e.message }));
   }
+  // проверка после обновления: откуда сервер взял данные и сколько игроков (без секретов)
+  if (req.method === 'GET' && path === '/status') {
+    const all = Object.values(users || {});
+    return send(res, 200, { ok: true, version: '2.0', host: SERVERLESS ? 'vercel' : 'render', db: pool ? 'postgres' : DB_URL ? 'supabase ' + DB_URL.replace(/^https?:\/\//, '').split('.')[0] : 'файл (БАЗА НЕ ПОДКЛЮЧЕНА)',
+      key: KEY_ROLE, loaded: LOADINFO.from, players: all.length, stars: all.reduce((a, u) => a + (Number(u.stars) || 0), 0), pixels: board.filter(c => c !== '0').length, bot: botName || '', owner: OWNER_ID });
+  }
   if (req.method === 'GET' && (path === '/' || path === '/index.html')) {
     try { const page = fs.readFileSync(__dirname + '/index.html', 'utf8').replace('<head>', '<head><script>window.API_SAME=1</script>'); res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' }); return res.end(page); } catch (e) { /* нет index.html — обычный ответ ниже */ }
   }
@@ -2544,6 +2564,7 @@ let queue = Promise.resolve(), lastTick = 0, lastCheck = 0, ver = null, fresh = 
 async function loadVer() {
   fresh = false;
   const rows = await readRows();
+  LOADINFO.from = rows.length ? 'base' : 'empty'; LOADINFO.at = Date.now();
   if (!rows.length) { fresh = true; ver = null; return; }
   const d = rows[0].data;
   if (typeof d.board !== 'string' || d.board.length !== SIZE * SIZE) throw new Error('в базе повреждённое поле');
