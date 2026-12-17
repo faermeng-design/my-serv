@@ -4,7 +4,8 @@
 // GROUP_BOT=1 (бот в группах раздаёт бонусную валюту), BOT_ADMIN_CODE (пароль админ-панели в боте).
 const http = require('http'), crypto = require('crypto'), fs = require('fs'), banner = require('./banner');
 
-const SIZE = 500, MAX_CHARGES = 5, REGEN_MS = 60000, COLORS = 36, TOP = 200;
+const SIZE = 500, COLORS = 36, TOP = 400;
+let MAX_CHARGES = 10, REGEN_MS = 60000; // меняются из админ-панели (Coder → Экономика)
 const TOKEN = process.env.BOT_TOKEN;
 const OWNER_ID = process.env.OWNER_ID || '8512557198';
 const DATA_FILE = process.env.DATA_FILE || 'data.json';
@@ -101,6 +102,178 @@ function verify(initData) {
   } catch { return null; }
 }
 
+// ====== Уведомления в бота: обо всех важных событиях. Игрок может их выключить (/notify/settings) ======
+const LOGIN_GAP = 30 * 60000; // «вход» — если игрока не было больше 30 минут
+// Виды уведомлений, которые игрок может выключать по отдельности в профиле (Настройки → Уведомления)
+const NOTE_CATS = ['login', 'game', 'market', 'club'];
+const noteCat = text => /^👋/.test(text) ? 'login' : /клуб/i.test(text) ? 'club' : /^(🎁 Покупка|🗑 Подарок)/.test(text) ? 'market' : 'game';
+function noteView(u) { const m = u.nmute || {}; return { notify: !u.notifyOff, quiet: !!u.nquiet, cats: Object.fromEntries(NOTE_CATS.map(c => [c, !m[c]])) }; }
+function notify(id, text, silent) {
+  const u = users[id]; if (!u || u.notifyOff) return;
+  if (u.nmute && u.nmute[noteCat(text)]) return;
+  say(id, text, { parse_mode: 'HTML', disable_web_page_preview: true, disable_notification: !!silent || !!u.nquiet }).catch(() => {}); // если бот не запущен у игрока — молча пропускаем
+}
+function loginNote(id, u) {
+  const time = new Date(Date.now() + ADVENT_OFFSET).toISOString().slice(11, 16);
+  const tips = [];
+  try { if (wheel(id).free) tips.push('🎰 бесплатная крутка рулетки'); } catch {}
+  try { const a = advent(id); if (a.season && a.days.some(d => d.state === 'today')) tips.push('🎄 окошко адвента'); } catch {}
+  notify(id, '👋 <b>' + html(shownName(u)) + '</b>, вход в Telegyou в ' + time + '.' + (tips.length ? '\nТебя ждут: ' + tips.join(', ') + '.' : '') + '\n\nЕсли это был не ты — напиши в поддержку.', true);
+}
+
+// ====== Эмодзи на поле за звёзды: 10 наклеек, не чаще одной в минуту ======
+const STICKERS = [['👻', 15], ['💀', 20], ['🤡', 25], ['👹', 35], ['🧟', 50], ['😺', 15], ['😹', 20], ['😻', 25], ['🙀', 35], ['😼', 50]];
+let STICKER_CD = 60000; const STICKER_MAX = 500;
+const stickerList = () => settings.stickers || (settings.stickers = []);
+const stickersView = id => ({ list: stickerList(), prices: STICKERS.map(([e, p]) => ({ e, p })), next: Math.max(0, (users[id].stk || 0) + STICKER_CD - Date.now()), stars: users[id].stars || 0 });
+async function placeSticker(id, b) {
+  const u = users[id], now = Date.now(), i = Number(b.i), inside = v => Number.isInteger(v) && v >= 0 && v < SIZE;
+  if (!settings.game && id !== OWNER_ID) return [503, { error: 'game off' }];
+  if (!inside(b.x) || !inside(b.y) || !Number.isInteger(i) || i < 0 || i >= STICKERS.length) return [400, { error: 'bad sticker' }];
+  if (now - (u.stk || 0) < STICKER_CD) return [429, { error: 'cooldown', next: (u.stk || 0) + STICKER_CD - now }];
+  const price = STICKERS[i][1];
+  if ((u.stars || 0) < price) return [409, { error: 'poor' }];
+  u.stars -= price; u.stk = now;
+  const list = stickerList(); list.push({ x: b.x, y: b.y, i, by: id, t: now });
+  if (list.length > STICKER_MAX) list.splice(0, list.length - STICKER_MAX);
+  dirty = true; await save();
+  notify(id, STICKERS[i][0] + ' Эмодзи размещено на поле (' + b.x + ', ' + b.y + ') за ' + price + ' ★. Следующее — через минуту.', true);
+  return [200, stickersView(id)];
+}
+
+// ====== Тапалка «Хомик»: 🐹 — очки только для рейтинга, потратить их нельзя ======
+const TAP = { per: 25, max: 2500, regen: 15, rate: 15 }; // за тап, макс. энергия, энергия в секунду, тапов в секунду максимум
+function tapEnergy(u, now) { return Math.min(TAP.max, (u.en === undefined ? TAP.max : u.en) + ((now - (u.ent || now)) / 1000) * TAP.regen); }
+function tapTop(id) {
+  const list = Object.entries(users).filter(([, x]) => (x.ham || 0) > 0 && !x.banned).sort((a, b) => b[1].ham - a[1].ham);
+  const rank = list.findIndex(([k]) => k === id) + 1;
+  return { rank: rank || null, top: list.slice(0, 20).map(([k, x], i) => ({ id: k, place: i + 1, name: shownName(x), photo: photoOf(k, x), ham: x.ham, me: k === id })) };
+}
+function tapView(id) { const u = users[id], now = Date.now(); return { ham: u.ham || 0, energy: Math.floor(tapEnergy(u, now)), ...TAP, ...tapTop(id) }; }
+
+
+// ===== Ивенты: запускаются в Coder → Ивенты, действуют на сервере, пока идут =====
+const EVENTS = {
+  px2: { t: 'Двойные пиксели', e: '⚡', d: 'Заряды восстанавливаются в 2 раза быстрее' },
+  box: { t: 'Счастливый бокс', e: '🍀', d: 'Без «пусто», крупные призы — в 2 раза чаще' },
+  ham2: { t: 'Хомик ×2', e: '🐹', d: 'За каждый тап в 2 раза больше хомков' },
+  stk: { t: 'Эмодзи за полцены', e: '😺', d: 'Все эмодзи на поле со скидкой 50%' },
+};
+const evList = () => settings.events || (settings.events = []);
+const evOn = type => { const now = Date.now(); return evList().some(e => e.type === type && e.start <= now && now < e.end); };
+function eventsView() {
+  const now = Date.now(), map = e => ({ id: e.id, type: e.type, ...EVENTS[e.type], start: e.start, end: e.end });
+  return { now, active: evList().filter(e => e.start <= now && now < e.end && EVENTS[e.type]).map(map), soon: evList().filter(e => e.start > now && EVENTS[e.type]).sort((a, b) => a.start - b.start).slice(0, 5).map(map) };
+}
+async function eventStart(b) {
+  const def = EVENTS[b.type], min = Number(b.minutes), after = Number(b.startIn || 0);
+  if (!def) return [400, { error: 'type' }];
+  if (!Number.isInteger(min) || min < 5 || min > 10080) return [400, { error: 'minutes' }];
+  if (!Number.isInteger(after) || after < 0 || after > 10080) return [400, { error: 'startIn' }];
+  const start = Date.now() + after * 60000, end = start + min * 60000, list = evList();
+  if (list.some(e => e.type === b.type && e.start < end && start < e.end)) return [409, { error: 'overlap' }];
+  list.push({ id: (settings.eventN = (settings.eventN || 0) + 1), type: b.type, start, end });
+  const fresh = list.filter(e => e.end > Date.now() - 7 * 86400000); settings.events = fresh.slice(-50); dirty = true; await save(); applyCfg();
+  if (b.announce === true) {
+    const hm = t => new Date(t).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', timeZone: process.env.TZ || 'Asia/Almaty' });
+    const dur = min >= 60 ? (min % 60 ? Math.floor(min / 60) + ' ч ' + (min % 60) + ' мин' : (min / 60) + ' ч') : min + ' мин';
+    const text = after ? `${def.e} Скоро ивент «${def.t}»!\n${def.d}.\nНачало в ${hm(start)}, продлится ${dur}. Не пропусти 🔥` : `${def.e} Ивент «${def.t}» начался!\n${def.d}.\nДлится ${dur} — заходи прямо сейчас 🔥`;
+    broadcast({ text, confirm: true }).catch(() => {});
+  }
+  return [200, eventsView()];
+}
+async function eventStop(b) {
+  const e = evList().find(x => x.id === Number(b.id)); if (!e) return [404, { error: 'not found' }];
+  if (e.start > Date.now()) settings.events = evList().filter(x => x !== e); else e.end = Date.now();
+  dirty = true; await save(); applyCfg(); return [200, eventsView()];
+}
+
+// ===== Техподдержка: игрок пишет обращение, оно попадает в админ-панель (Coder → Поддержка) =====
+const SUP_TOPICS = ['Звёзды и покупки', 'Ошибка в игре', 'Подарки и рынок', 'Клубы', 'Жалоба на игрока', 'Предложение', 'Другое'];
+const SUP_STATUS = ['new', 'work', 'answered', 'closed'];
+const tickets = () => settings.tickets || (settings.tickets = []);
+const supText = v => String(v || '').replace(/\s+$/g, '').slice(0, 1000);
+function supView(t, admin) {
+  const u = users[t.uid] || {};
+  return { id: t.id, topic: t.topic, status: t.status, t: t.t, upd: t.upd, msgs: t.msgs, unread: admin ? !!t.ua : !!t.uu,
+    ...(admin ? { uid: t.uid, name: shownName(u), username: u.username || '', stars: u.stars || 0 } : {}) };
+}
+function supList(id) { return { topics: SUP_TOPICS, list: tickets().filter(t => t.uid === id).sort((a, b) => b.upd - a.upd).slice(0, 30).map(t => supView(t)) }; }
+const supUnread = id => tickets().filter(t => t.uid === id && t.uu).length;
+async function supNew(id, b) {
+  const u = users[id], text = supText(b.text), now = Date.now();
+  if (!SUP_TOPICS.includes(b.topic)) return [400, { error: 'topic' }];
+  if (text.trim().length < 5) return [400, { error: 'short' }];
+  if (now - (u.supT || 0) < 60000) return [429, { error: 'cooldown', next: (u.supT || 0) + 60000 - now }];
+  if (tickets().filter(t => t.uid === id && t.status !== 'closed').length >= 3) return [409, { error: 'too many' }];
+  const list = tickets(), tk = { id: (settings.ticketN = (settings.ticketN || 0) + 1), uid: id, topic: b.topic, status: 'new', t: now, upd: now, ua: true, msgs: [{ from: 'user', text, t: now }] };
+  list.push(tk); if (list.length > 2000) list.splice(0, list.length - 2000);
+  u.supT = now; dirty = true; await save();
+  say(OWNER_ID, `🛟 Новое обращение №${tk.id} · ${tk.topic}\nОт: ${shownName(u)}${u.username ? ' @' + u.username : ''} (ID ${id})\n\n${text.slice(0, 600)}\n\nОтветить: Coder → Поддержка`).catch(() => {});
+  return [200, { ok: true, id: tk.id, ...supList(id) }];
+}
+async function supUser(id, b, act) {
+  const tk = tickets().find(t => t.id === Number(b.id) && t.uid === id);
+  if (!tk) return [404, { error: 'not found' }];
+  if (act === 'read') { if (tk.uu) { tk.uu = false; dirty = true; } return [200, { ticket: supView(tk) }]; }
+  if (act === 'close') { tk.status = 'closed'; tk.upd = Date.now(); tk.uu = false; dirty = true; await save(); return [200, { ticket: supView(tk), ...supList(id) }]; }
+  const text = supText(b.text); if (text.trim().length < 1) return [400, { error: 'short' }];
+  if (tk.msgs.length >= 60) return [409, { error: 'long thread' }];
+  tk.msgs.push({ from: 'user', text, t: Date.now() }); tk.status = 'new'; tk.upd = Date.now(); tk.ua = true; dirty = true; await save();
+  say(OWNER_ID, `🛟 Обращение №${tk.id}: игрок дописал\n\n${text.slice(0, 600)}`).catch(() => {});
+  return [200, { ticket: supView(tk) }];
+}
+function supAdminList(b) {
+  const f = b.filter || 'open', all = tickets();
+  const list = all.filter(t => f === 'all' ? true : f === 'closed' ? t.status === 'closed' : t.status !== 'closed')
+    .sort((a, b2) => (b2.ua - a.ua) || (b2.upd - a.upd)).slice(0, 100).map(t => supView(t, true));
+  return { list, counts: { new: all.filter(t => t.status === 'new').length, work: all.filter(t => t.status === 'work').length, open: all.filter(t => t.status !== 'closed').length, all: all.length } };
+}
+async function supAdmin(b, act) {
+  const tk = tickets().find(t => t.id === Number(b.id));
+  if (!tk) return [404, { error: 'not found' }];
+  if (act === 'open') { if (tk.ua) { tk.ua = false; dirty = true; } return [200, { ticket: supView(tk, true) }]; }
+  if (act === 'status') { if (!SUP_STATUS.includes(b.status)) return [400, { error: 'status' }]; tk.status = b.status; tk.upd = Date.now(); dirty = true; await save();
+    if (b.status === 'closed') notify(tk.uid, `🛟 Обращение №${tk.id} закрыто. Если вопрос остался — напиши в поддержку ещё раз.`, true);
+    return [200, { ticket: supView(tk, true) }]; }
+  const text = supText(b.text); if (text.trim().length < 1) return [400, { error: 'short' }];
+  tk.msgs.push({ from: 'admin', text, t: Date.now() }); tk.status = 'answered'; tk.upd = Date.now(); tk.uu = true; tk.ua = false; dirty = true; await save();
+  notify(tk.uid, `🛟 Поддержка ответила на обращение №${tk.id}:\n\n${text.slice(0, 800)}\n\nОткрой приложение → Поддержка, чтобы ответить.`);
+  return [200, { ticket: supView(tk, true) }];
+}
+
+// ===== Обмен хомков на звёзды =====
+// Хомки приходят только из энергии: максимум TAP.regen в секунду (~54 000 в час непрерывного тапания).
+// Курс 1 000 🐹 = 1 ★ и лимит 100 ★ в день дают приятный бонус, но не больше половины крутки рулетки в день.
+const HAMX = { rate: 1000, day: 100 };
+function hamxView(id) {
+  const u = users[id], d = dayKey(), used = u.hx && u.hx.d === d ? u.hx.n : 0;
+  return { ham: u.ham || 0, stars: u.stars || 0, rate: HAMX.rate, limit: HAMX.day, left: Math.max(0, HAMX.day - used), max: Math.max(0, Math.min(HAMX.day - used, Math.floor((u.ham || 0) / HAMX.rate))) };
+}
+async function hamExchange(id, b) {
+  const u = users[id], n = b.stars;
+  if (!Number.isInteger(n) || n < 1) return [400, { error: 'bad amount' }];
+  const v = hamxView(id);
+  if (n > v.left) return [409, { error: 'limit', ...v }];
+  const cost = n * HAMX.rate;
+  if ((u.ham || 0) < cost) return [409, { error: 'poor', need: cost, ...v }];
+  const d = dayKey();
+  u.ham -= cost; u.stars = (u.stars || 0) + n; u.hx = { d, n: (u.hx && u.hx.d === d ? u.hx.n : 0) + n }; dirty = true; await save();
+  if (n >= 50) notify(id, `🐹→⭐ Обмен: −${cost} хомков, +${n} ★`, true);
+  return [200, { ok: true, got: n, spent: cost, ...hamxView(id) }];
+}
+function doTap(id, b) {
+  const u = users[id], now = Date.now(), want = Number(b.n);
+  if (!Number.isInteger(want) || want < 1 || want > 200) return [400, { error: 'bad taps' }];
+  const since = Math.max(0.2, (now - (u.tapT || now - 1000)) / 1000), allowed = Math.ceil(since * TAP.rate) + 3; // защита от автокликера
+  let e = tapEnergy(u, now), n = Math.min(want, allowed, Math.floor(e / TAP.per));
+  const before = tapTop(id).rank;
+  u.ham = (u.ham || 0) + n * TAP.per; u.en = e - n * TAP.per; u.ent = now; u.tapT = now; dirty = true;
+  const v = tapView(id);
+  if (n && v.rank && v.rank <= 20 && (!before || v.rank < before) && now - (u.tapNote || 0) > 10 * 60000) { u.tapNote = now; notify(id, '🐹 Ты поднялся на <b>#' + v.rank + '</b> в топе тапперов Хомика!', true); }
+  return [200, { ...v, got: n * TAP.per }];
+}
+
 function profile(tg) {
   const id = String(tg.id);
   let u = users[id];
@@ -166,6 +339,7 @@ const say = (chat_id, text, extra) => api('sendMessage', { chat_id, text, ...ext
 // Бот работает только там, где он админ. Каждый участник получает за выигрыш PRIZE.
 // DRAWS: не чаще раза в every минут выбрать people случайных участников из тех, кто общался
 const GROUP_BOT = process.env.GROUP_BOT === '1', SUPPORT = process.env.SUPPORT_BOT === '1';
+const HOOK = crypto.createHash('sha256').update('hook:' + (TOKEN || '')).digest('hex').slice(0, 32), setupFails = [];
 const PRIZE = 5, MINUTE = Number(process.env.GROUP_MINUTE_MS) || 60000;
 const DRAWS = [{ every: 3, people: 1 }, { every: 10, people: 2 }, { every: 30, people: 5 }, { every: 60, people: 10 }];
 const BOT_ID = Number(TOKEN.split(':')[0]), adminCache = new Map(), commandAt = new Map();
@@ -548,23 +722,25 @@ function rating(id) {
   return {
     bot: botName,
     top: list.slice(0, TOP).map(([k, u, pts]) => ({ id: k, banner: u.banner || null, badges: badgesOf(k, u), name: shownName(u), username: u.username, photo: photoOf(k, u), score: u.score, invited: u.invited || 0, points: pts, me: k === id })),
-    me: { ava: me.ava || 0, score: me.score, invited: me.invited || 0, points: points(me), rank: rank || null, banner: me.banner || null, badges: badgesOf(id, me), show: showGift(me), gifts: (me.gifts || []).length },
+    me: { ava: me.ava || 0, score: me.score, invited: me.invited || 0, points: points(me), rank: rank || null, banner: me.banner || null, badges: badgesOf(id, me), show: showGift(me), shows: showsOf(me), gifts: (me.gifts || []).length },
     resetIn: Math.ceil((HOUR - Date.now() % HOUR) / 1000),
     tasks: TASKS.map((t, i) => ({ title: t.title, bonus: t.bonus, level: t.level, goal: t.goal, have: Math.min(t.goal, me[t.key]), done: me.done.includes(i) }))
   };
 }
 
 // ====== Профиль игрока и анимированный баннер ======
-const BADGES = ['dev', 'dev_m', 'dev_masanya', 'team', 'verified', 'star', 'vip', 'mod', 'champ', 'gift', 'fire'];
+// роли: админские (галочка + подсветка ника) и роли игроков, которые выдаются в админ-панели
+const BADGES = ['owner', 'dev', 'dev_m', 'dev_masanya', 'team', 'mod', 'legend', 'vip', 'veteran', 'verified', 'star', 'champ', 'gift', 'fire'];
 const badgesOf = (pid, u) => [...new Set([...(String(pid) === OWNER_ID ? ['dev'] : []), ...((u && u.badges) || []).filter(x => BADGES.includes(x))])];
-const BANNERS = ['aurora', 'neon', 'fire', 'ocean', 'sunset', 'candy', 'galaxy', 'snow', 'pixels', 'matrix', 'gold', 'tg', 'xmas', 'synth', 'wave', 'cyber', 'royal', 'mint'];
+const BANNERS = ['lava', 'night', 'rain', 'sakura', 'deep', 'disco', 'storm', 'cosmos', 'hearts', 'starfall', 'aurora', 'neon', 'fire', 'ocean', 'sunset', 'candy', 'galaxy', 'snow', 'pixels', 'matrix', 'gold', 'tg', 'xmas', 'synth', 'wave', 'cyber', 'royal', 'mint',
+  ...Array.from({ length: 24 }, (_, i) => 'meme' + (i + 1)), ...Array.from({ length: 12 }, (_, i) => 'scene' + (i + 1))]; // 24 мем-баннера и 12 анимированных сцен нового дизайна
 function playerCard(pid, viewer) {
   const u = users[pid];
   if (!u) return null;
   const list = Object.entries(users).map(([k, x]) => [k, points(x)]).filter(x => x[1] > 0 && !users[x[0]].banned).sort((a, b) => b[1] - a[1]);
   const i = list.findIndex(x => x[0] === pid);
   return { id: pid, name: shownName(u), username: u.username || '', photo: photoOf(pid, u), score: u.score, invited: u.invited || 0, points: points(u),
-    rank: i >= 0 ? i + 1 : null, joined: u.joined || 0, banner: u.banner || null, badges: badgesOf(pid, u), gifts: u.hideGifts && pid !== viewer ? [] : (u.gifts || []).slice(-60), show: u.hideGifts && pid !== viewer ? null : showGift(u), giftsHidden: !!u.hideGifts && pid !== viewer, friends: (u.friends || []).length, friend: !!(users[viewer] && (users[viewer].friends || []).includes(pid)), me: pid === viewer };
+    rank: i >= 0 ? i + 1 : null, joined: u.joined || 0, banner: u.banner || null, badges: badgesOf(pid, u), gifts: u.hideGifts && pid !== viewer ? [] : (u.gifts || []).slice(-60), show: u.hideGifts && pid !== viewer ? null : showGift(u), shows: u.hideGifts && pid !== viewer ? [] : showsOf(u), giftsHidden: !!u.hideGifts && pid !== viewer, friends: (u.friends || []).length, friend: !!(users[viewer] && (users[viewer].friends || []).includes(pid)), me: pid === viewer };
 }
 async function setFriend(id, b) {
   const pid = String(b.pid), u = users[id];
@@ -594,7 +770,12 @@ async function setBanner(id, b) {
 
 
 // ====== Клубы: до 100 игроков, лидер добавляет и удаляет участников ======
-const CLUB_MAX = 100, CLUB_NAME_MIN = 3, CLUB_NAME_MAX = 24;
+let CLUB_MAX = 200, CLUB_COST = Number(process.env.CLUB_COST) || 30000; const CLUB_NAME_MIN = 3, CLUB_NAME_MAX = 24, CLUB_REQ_MAX = 200;
+const CLUB_MODES = ['open', 'request', 'invite']; // открытый, по заявкам, только по приглашению (ссылке)
+const clubCode = () => crypto.randomBytes(5).toString('hex');
+const clubMode = c => CLUB_MODES.includes(c.mode) ? c.mode : 'open';
+function clubLink(c, withCode) { if (!botName) return ''; return 'https://t.me/' + botName + '?startapp=club_' + c.id.slice(1) + (withCode ? '_' + (c.code || (c.code = clubCode())) : ''); }
+function dropRequests(pid) { for (const c of Object.values(clubStore().list)) if (c.req && c.req.some(r => r.id === pid)) c.req = c.req.filter(r => r.id !== pid); }
 const clubStore = () => settings.clubs || (settings.clubs = { next: 1, list: {} });
 const clubName = s => typeof s === 'string' ? s.replace(/[\u0000-\u001f<>]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, CLUB_NAME_MAX) : '';
 const clubLabel = { stars: '★ звёзд', bonus: 'бонусных очков', score: 'пикселей', spins: 'круток' };
@@ -606,18 +787,20 @@ function notifyGrant(pid, grant) { // уведомление в бота: «ни
 function clubMembers(c) { return c.members.filter(m => users[m]); }
 function clubBrief(c, viewer) {
   const ms = clubMembers(c), o = users[c.owner];
-  return { id: c.id, name: c.name, icon: c.icon || 0, bg: c.bg || 0, img: c.img ? c.imgv || 1 : 0, count: ms.length, max: CLUB_MAX, frozen: !!c.frozen, owner: { id: c.owner, name: o ? shownName(o) : '?' }, mine: viewer ? (users[viewer] || {}).club === c.id : false };
+  return { id: c.id, name: c.name, icon: c.icon || 0, bg: c.bg || 0, img: c.img ? c.imgv || 1 : 0, count: ms.length, max: CLUB_MAX, mode: clubMode(c), frozen: !!c.frozen, owner: { id: c.owner, name: o ? shownName(o) : '?' }, mine: viewer ? (users[viewer] || {}).club === c.id : false };
 }
 function clubFull(c, viewer) {
   const ms = clubMembers(c);
   const black = c.owner === viewer ? (c.black || []).filter(m => users[m]).map(m => ({ id: m, name: shownName(users[m]), username: users[m].username || '' })) : undefined;
-  return { ...clubBrief(c, viewer), isOwner: c.owner === viewer, black, members: ms.map(m => { const u = users[m]; return { id: m, name: shownName(u), username: u.username || '', photo: photoOf(m, u), score: u.score, owner: m === c.owner, badges: badgesOf(m, u) }; }) };
+  const own = c.owner === viewer, member = c.members.includes(viewer);
+  const requests = own ? (c.req || []).filter(r => users[r.id]).map(r => ({ id: r.id, name: shownName(users[r.id]), username: users[r.id].username || '', photo: photoOf(r.id, users[r.id]), score: users[r.id].score, t: r.t })) : undefined;
+  return { ...clubBrief(c, viewer), requests, requested: !!(c.req || []).some(r => r.id === viewer), link: (member && clubMode(c) !== 'invite') || own ? clubLink(c, false) : '', invite: own ? clubLink(c, true) : '', isOwner: c.owner === viewer, black, members: ms.map(m => { const u = users[m]; return { id: m, name: shownName(u), username: u.username || '', photo: photoOf(m, u), score: u.score, owner: m === c.owner, badges: badgesOf(m, u) }; }) };
 }
 function clubsView(id) {
   const st = clubStore(), u = users[id], mine = u.club && st.list[u.club] ? st.list[u.club] : null;
   if (u.club && !mine) delete u.club;
-  const list = Object.values(st.list).sort((a, b) => clubMembers(b).length - clubMembers(a).length || a.id.localeCompare(b.id)).slice(0, 100).map(c => clubBrief(c, id));
-  return { list, mine: mine ? clubFull(mine, id) : null, max: CLUB_MAX };
+  const list = Object.values(st.list).filter(c => clubMode(c) !== 'invite' || (mine && mine.id === c.id)).sort((a, b) => clubMembers(b).length - clubMembers(a).length || a.id.localeCompare(b.id)).slice(0, 100).map(c => clubBrief(c, id));
+  return { list, mine: mine ? clubFull(mine, id) : null, max: CLUB_MAX, cost: CLUB_COST, stars: u.stars || 0 };
 }
 function findPlayer(q) {
   q = String(q || '').trim().replace(/^@/, '').toLowerCase(); if (!q) return null;
@@ -633,8 +816,12 @@ async function clubAct(id, path, b) {
     const name = clubName(b.name);
     if (name.length < CLUB_NAME_MIN) return [400, { error: 'bad name' }];
     if (Object.values(st.list).some(c => c.name.toLowerCase() === name.toLowerCase())) return [409, { error: 'name taken' }];
-    const c = { id: 'c' + st.next++, name, owner: id, members: [id], created: Date.now() };
-    st.list[c.id] = c; u.club = c.id; dirty = true; await save();
+    if (id !== OWNER_ID && (u.stars || 0) < CLUB_COST) return [409, { error: 'poor', cost: CLUB_COST }];
+    if (id !== OWNER_ID) u.stars -= CLUB_COST;
+    const mode = CLUB_MODES.includes(b.mode) ? b.mode : 'open';
+    const c = { id: 'c' + st.next++, name, owner: id, members: [id], created: Date.now(), mode, code: clubCode(), req: [] };
+    st.list[c.id] = c; u.club = c.id; dropRequests(id); dirty = true; await save();
+    notify(id, '🏰 Клуб «' + html(name) + '» создан' + (id !== OWNER_ID ? ' за ' + CLUB_COST + ' ★' : '') + '. Ты лидер: до ' + CLUB_MAX + ' участников.');
     return [200, clubsView(id)];
   }
   if (path === '/club/join') {
@@ -644,18 +831,44 @@ async function clubAct(id, path, b) {
     if (c.frozen) return [403, { error: 'frozen' }];
     if ((c.black || []).includes(id)) return [403, { error: 'blocked' }];
     if (clubMembers(c).length >= CLUB_MAX) return [409, { error: 'full' }];
-    c.members.push(id); u.club = c.id; dirty = true; await save();
-    if (c.owner !== id) say(c.owner, '🏰 В клуб «' + html(c.name) + '» вступил ' + html(shownName(u)) + '.', { parse_mode: 'HTML' }).catch(() => {});
+    const byLink = typeof b.code === 'string' && !!c.code && b.code === c.code, mode = clubMode(c);
+    if (!byLink && mode === 'invite') return [403, { error: 'invite only' }];
+    if (!byLink && mode === 'request') { // заявка: лидер принимает или отклоняет
+      const req = c.req || (c.req = []);
+      if (!req.some(r => r.id === id)) { if (req.length >= CLUB_REQ_MAX) return [409, { error: 'requests full' }]; req.push({ id, t: Date.now() }); dirty = true; await save();
+        notify(c.owner, '📝 Заявка в клуб «' + html(c.name) + '» от ' + html(shownName(u)) + (u.username ? ' (@' + html(u.username) + ')' : '') + '. Прими или отклони её в клубе.'); }
+      return [200, { ...clubsView(id), requested: c.id }];
+    }
+    c.members.push(id); u.club = c.id; dropRequests(id); dirty = true; await save();
+    if (c.owner !== id) notify(c.owner, '🏰 В клуб «' + html(c.name) + '» вступил ' + html(shownName(u)) + (byLink ? ' по ссылке-приглашению' : '') + '.', true);
     return [200, clubsView(id)];
   }
+  if (path === '/club/unrequest') { const x = st.list[String(b.id)]; if (x && x.req) { x.req = x.req.filter(r => r.id !== id); dirty = true; } return [200, clubsView(id)]; }
   const c = u.club && st.list[u.club];
   if (!c) return [400, { error: 'no club' }];
+  if (path === '/club/link') return [200, { link: clubMode(c) !== 'invite' || c.owner === id ? clubLink(c, false) : '', invite: c.owner === id ? clubLink(c, true) : '' }];
   if (path === '/club/leave') {
     if (c.owner === id) return [400, { error: 'owner' }];
     c.members = c.members.filter(m => m !== id); delete u.club; dirty = true; await save();
     return [200, clubsView(id)];
   }
   if (c.owner !== id) return [403, { error: 'owner only' }];
+  if (path === '/club/request') { // { pid, ok }
+    const pid = String(b.pid), req = c.req || [];
+    if (!req.some(r => r.id === pid)) return [404, { error: 'no request' }];
+    c.req = req.filter(r => r.id !== pid);
+    const t = users[pid];
+    if (b.ok && t) {
+      if (t.club && st.list[t.club]) { dirty = true; return [409, { error: 'in club' }]; }
+      if ((c.black || []).includes(pid)) { dirty = true; return [409, { error: 'in black' }]; }
+      if (clubMembers(c).length >= CLUB_MAX) return [409, { error: 'full' }];
+      c.members.push(pid); t.club = c.id; dropRequests(pid);
+      notify(pid, '✅ Твою заявку в клуб «' + html(c.name) + '» приняли. Добро пожаловать!');
+    } else if (t) notify(pid, '❌ Заявку в клуб «' + html(c.name) + '» отклонили.', true);
+    dirty = true; await save();
+    return [200, clubsView(id)];
+  }
+  if (path === '/club/invite/reset') { c.code = clubCode(); dirty = true; await save(); return [200, { ...clubsView(id), invite: clubLink(c, true) }]; }
   if (path === '/club/add') {
     const pid = findPlayer(b.q);
     if (!pid) return [404, { error: 'no player' }];
@@ -665,7 +878,7 @@ async function clubAct(id, path, b) {
     if ((c.black || []).includes(pid)) return [409, { error: 'in black' }];
     if (c.frozen) return [403, { error: 'frozen' }];
     if (clubMembers(c).length >= CLUB_MAX) return [409, { error: 'full' }];
-    c.members.push(pid); t.club = c.id; dirty = true; await save();
+    c.members.push(pid); t.club = c.id; dropRequests(pid); dirty = true; await save();
     say(pid, shownName(t) + ', тебя добавили в клуб «' + c.name + '»').catch(() => {});
     return [200, clubsView(id)];
   }
@@ -673,11 +886,13 @@ async function clubAct(id, path, b) {
     const pid = String(b.pid);
     if (pid === id || !c.members.includes(pid)) return [400, { error: 'bad player' }];
     c.members = c.members.filter(m => m !== pid); if (users[pid]) delete users[pid].club; dirty = true; await save();
+    notify(pid, '🚪 Тебя удалили из клуба «' + html(c.name) + '».', true);
     return [200, clubsView(id)];
   }
   if (path === '/club/settings') {
     if (b.icon !== undefined) { if (!Number.isInteger(b.icon) || b.icon < 0 || b.icon > 14) return [400, { error: 'bad icon' }]; c.icon = b.icon; }
     if (b.bg !== undefined) { if (!Number.isInteger(b.bg) || b.bg < 0 || b.bg > 11) return [400, { error: 'bad bg' }]; c.bg = b.bg; }
+    if (b.mode !== undefined) { if (!CLUB_MODES.includes(b.mode)) return [400, { error: 'bad mode' }]; c.mode = b.mode; if (b.mode === 'open' && c.req && c.req.length) c.req = []; }
     if (b.image === null) { delete c.img; delete c.imgv; }
     else if (b.image !== undefined) {
       if (typeof b.image !== 'string' || b.image.length > 120000 || !/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(b.image)) return [400, { error: 'bad image' }];
@@ -698,6 +913,8 @@ async function clubAct(id, path, b) {
       if (pid === id || !Object.hasOwn(users, pid)) return [400, { error: 'bad player' }];
       c.members = c.members.filter(m => m !== pid); if (users[pid] && users[pid].club === c.id) delete users[pid].club;
       if (!bl.includes(pid)) bl.push(pid);
+      if (c.req) c.req = c.req.filter(r => r.id !== pid);
+      notify(pid, '⛔ Ты в чёрном списке клуба «' + html(c.name) + '»: вступить в него нельзя.', true);
     }
     dirty = true; await save();
     return [200, clubsView(id)];
@@ -741,9 +958,32 @@ const chatRate = new Map(), fRoutes = new Map();
 const streakNow = c => c && c.d && (c.d === dayStr() || c.d === dayStr(-1)) ? c.n || 0 : 0;
 const areFriends = (a, b) => ((users[a] || {}).friends || []).includes(b) || ((users[b] || {}).friends || []).includes(a);
 const peerBrief = (pid) => { const u = users[pid]; return { pid, name: shownName(u), username: u.username || '', photo: photoOf(pid, u), badges: badgesOf(pid, u) }; };
+const dayEnd = off => Date.parse(dayStr(off + 1)); // конец суток (UTC)
+// Огонёк как в TikTok: lit — горит, risk — сегодня ещё не продлён (⏳), lost — погас недавно (серый), new — ещё не зажигали
+function flameOf(c, id, pid) {
+  const t = dayStr(), n = streakNow(c), today = { me: !!(c && c.s && c.s[id] === t), friend: !!(c && c.s && c.s[pid] === t) };
+  if (n) { const done = c.d === t; return { n, state: done ? 'lit' : 'risk', left: Math.max(0, (done ? dayEnd(1) : dayEnd(0)) - Date.now()), today }; }
+  if (c && c.n && c.d && c.d >= dayStr(-4)) return { n: 0, state: 'lost', lost: c.n, today };
+  return { n: 0, state: 'new', today };
+}
+// За 4 часа до конца суток напоминаем в бота тем, кто ещё не продлил огонёк
+function flameRemind() {
+  const left = dayEnd(0) - Date.now(); if (left > 4 * 3600000) return;
+  const t = dayStr(), y = dayStr(-1);
+  for (const [k, c] of Object.entries(chatStore())) {
+    if (c.d !== y || !c.n || c.wr === t) continue;
+    c.wr = t; dirty = true;
+    const [a, b] = k.split('_');
+    for (const [x, o] of [[a, b], [b, a]]) {
+      if (!users[x] || !users[o] || (c.s && c.s[x] === t)) continue;
+      notify(x, '⏳ Огонёк 🔥' + c.n + ' с <b>' + html(shownName(users[o])) + '</b> погаснет через ' + Math.ceil(left / 3600000) + ' ч. Напиши другу, чтобы его сохранить!');
+    }
+  }
+}
+if (!SERVERLESS) ready.then(() => setInterval(() => { try { flameRemind(); } catch (e) { console.error('Огонёк:', e.message); } }, 15 * 60000));
 function chatView(id, pid) {
   const c = chatStore()[pairKey(id, pid)] || { m: [] }, t = dayStr();
-  return { ...peerBrief(pid), streak: streakNow(c), today: { me: !!(c.s && c.s[id] === t), friend: !!(c.s && c.s[pid] === t) }, msgs: c.m.slice(-60).map(x => ({ me: x.f === id, t: x.t, x: x.x })) };
+  return { ...peerBrief(pid), streak: streakNow(c), flame: flameOf(c, id, pid), today: { me: !!(c.s && c.s[id] === t), friend: !!(c.s && c.s[pid] === t) }, msgs: c.m.slice(-60).map(x => ({ me: x.f === id, t: x.t, x: x.x })) };
 }
 function chatList(id) {
   const u = users[id], set = new Set(u.friends || []);
@@ -752,7 +992,7 @@ function chatList(id) {
   for (const pid of set) {
     if (!users[pid] || pid === id) continue;
     const c = chatStore()[pairKey(id, pid)], last = c && c.m.length ? c.m[c.m.length - 1] : null, seen = c && c.r && c.r[id] || 0;
-    out.push({ ...peerBrief(pid), streak: streakNow(c), last: last ? { x: last.x.slice(0, 60), t: last.t, me: last.f === id } : null, unread: c ? c.m.filter(x => x.f !== id && x.t > seen).length : 0 });
+    out.push({ ...peerBrief(pid), streak: streakNow(c), flame: flameOf(c, id, pid), last: last ? { x: last.x.slice(0, 60), t: last.t, me: last.f === id } : null, unread: c ? c.m.filter(x => x.f !== id && x.t > seen).length : 0 });
   }
   return out.sort((a, b) => (b.last ? b.last.t : 0) - (a.last ? a.last.t : 0) || b.streak - a.streak).slice(0, 200);
 }
@@ -778,10 +1018,10 @@ async function sendChat(id, b) {
   for (const x of [id, pid]) { const t = ust(users[x]); if ((c.n || 0) > t.best) t.best = c.n; }
   dirty = true; await save();
   const n = streakNow(c), me = users[id];
-  say(pid, '💬 ' + html(shownName(me)) + (n ? ' 🔥' + n : '') + ':\n' + html(text) + '\n\n' + (up ? '🔥 Огонёк продлён: ' + n + '\n' : '') + (rw ? '🎁 Награда за огонёк: +' + rw + ' ★ каждому!\n' : '') + 'Ответь на это сообщение, и ответ уйдёт другу.', { parse_mode: 'HTML' })
+  say(pid, '💬 ' + html(shownName(me)) + (n ? ' 🔥' + n : '') + ':\n' + html(text) + '\n\n' + (up ? (n === 1 ? '🔥 Огонёк зажёгся! Пишите друг другу каждый день\n' : '🔥 Огонёк продлён: ' + n + '\n') : '') + (rw ? '🎁 Награда за огонёк: +' + rw + ' ★ каждому!\n' : '') + 'Ответь на это сообщение, и ответ уйдёт другу.', { parse_mode: 'HTML' })
     .then(m => { if (m && m.message_id) { fRoutes.set(m.message_id, { from: id, to: pid }); if (fRoutes.size > 3000) fRoutes.delete(fRoutes.keys().next().value); } }).catch(() => {});
   if (rw) say(id, '🎁 Огонёк с ' + html(shownName(users[pid])) + ' ' + n + ' дн.: +' + rw + ' ★!', { parse_mode: 'HTML' }).catch(() => {});
-  return [200, { ...chatView(id, pid), reward: rw }];
+  return [200, { ...chatView(id, pid), reward: rw, lit: up ? n : 0 }];
 }
 async function chatAct(id, path, b) {
   if (path === '/chat/list') return [200, { list: chatList(id) }];
@@ -917,7 +1157,7 @@ async function auctionSettle() {
     if (!L || !u) continue;
     if ((u.gifts || []).length >= GIFT_LIMIT) { u.stars = (u.stars || 0) + a.bid; continue; }
     let no; if (Number(k) === 0) no = ++m.ltd.sold; else { (m.ltd.s || (m.ltd.s = {})); no = m.ltd.s[k] = (m.ltd.s[k] || 0) + 1; }
-    const g = { id: Number(k) === 0 ? 'L' + no : 'L' + k + '_' + no, no, ltd: 1, l: Number(k), m: 13, b: L.b, p: L.p, t: 5 };
+    const g = { id: Number(k) === 0 ? 'L' + no : 'L' + k + '_' + no, no, ltd: 1, l: Number(k), m: L.m, b: L.b, p: L.p, t: 5 };
     (u.gifts || (u.gifts = [])).push({ ...g, got: now, paid: a.bid }); statBuy(u, a.bid);
     if (!u.show) u.show = g.id;
     say(a.by, '🏆 Ты выиграл аукцион: «' + html(L.name) + '» № ' + no + ' за ' + a.bid + ' ★!', { parse_mode: 'HTML' }).catch(() => {});
@@ -981,6 +1221,7 @@ async function dqClaim(id, b) {
     add = DQ_ALL + Math.min(u.dqs, DQ_STREAK_MAX) * DQ_STREAK_STEP;
   }
   q.got.push(i); u.stars = (u.stars || 0) + add; dirty = true; await save();
+  notify(id, '✅ Задания дня: +' + add + ' ★ зачислено.', true);
   return [200, { ...dqView(id), added: add, stars: u.stars }];
 }
 const backupJson = () => JSON.stringify({ saved: Date.now(), board: board.join(''), users, payouts, contest, closedAt, support, news, posts, stats, settings, edits, wallet, groups, joins });
@@ -1004,7 +1245,8 @@ const reportStore = () => settings.reports || (settings.reports = { next: 1, lis
 function refView(id) {
   const u = users[id], list = Object.entries(users).filter(([k, x]) => x.ref === id && x.counted).sort((a, b) => b[1].joined - a[1].joined).slice(0, 30).map(([k, x]) => ({ name: shownName(x), joined: x.joined, buys: ust(x).bought }));
   const cnt = u.invited || 0, next = Object.keys(REF_MILES).map(Number).find(m => m > cnt) || null;
-  return { invited: cnt, earned: u.refEarn || 0, per: REF_STARS, welcome: REF_WELCOME, pct: Math.round(REF_PCT * 100), miles: Object.entries(REF_MILES).map(([m, r]) => ({ m: Number(m), stars: r, got: (u.refMiles || []).includes(Number(m)) })), next, list };
+  const pending = Object.values(users).filter(x => x.ref === id && !x.counted).length;
+  return { invited: cnt, pending, earned: u.refEarn || 0, per: REF_STARS, welcome: REF_WELCOME, pct: Math.round(REF_PCT * 100), miles: Object.entries(REF_MILES).map(([m, r]) => ({ m: Number(m), stars: r, got: (u.refMiles || []).includes(Number(m)) })), next, list };
 }
 async function sendReport(id, b) {
   const pid = String(b.pid), reason = REPORT_REASONS[b.reason] ? b.reason : '';
@@ -1088,7 +1330,7 @@ async function adminPromo(b) {
 
 // ====== Рынок подарков: фон, узор и редкость, как у подарков в Telegram ======
 const MARKET_PRICE = 15000, MARKET_SLOTS = 12, GIFT_LIMIT = 300;
-const GMODELS = [['tree', '🎄', 'Ёлка'], ['star', '⭐', 'Звезда'], ['gift', '🎁', 'Подарок'], ['flake', '❄️', 'Снежинка'], ['deer', '🦌', 'Олень'], ['bell', '🔔', 'Колокольчик'], ['bear', '🧸', 'Мишка'], ['rocket', '🚀', 'Ракета'], ['crown', '👑', 'Корона'], ['gem', '💎', 'Алмаз'], ['dragon', '🐉', 'Дракон'], ['fire', '🔥', 'Огонь'],
+const GMODELS = [['tree', '🍾', 'Шампанское'], ['star', '🪙', 'Монета'], ['gift', '🗝️', 'Ключ'], ['flake', '💍', 'Перстень'], ['deer', '🎖️', 'Орден'], ['bell', '🥂', 'Бокалы'], ['bear', '🥇', 'Медаль'], ['rocket', '🏎️', 'Болид'], ['crown', '👑', 'Корона'], ['gem', '💎', 'Бриллиант'], ['dragon', '🐉', 'Дракон'], ['fire', '🖋️', 'Перо'],
   ['watch', '⌚', 'Мужские часы'], ['cup', '🏆', 'Кубок поддержки']]; // последняя модель только у подарка №1, в случайные не попадает
 const GTIERS = [['common', 'Обычный', 50], ['rare', 'Редкий', 28], ['epic', 'Эпический', 14], ['legend', 'Легендарный', 7], ['myth', 'Мифический', 1], ['ltd', 'Лимитированный', 0]]; // последний столбец — шанс в процентах
 const GBGS = [['Серый лёд', '#a9b6c8', '#566277'], ['Мята', '#86e0c0', '#2c8c75'], ['Небо', '#93c9ff', '#3a72c2'],
@@ -1105,7 +1347,10 @@ const LTDS = [ // лимитированные кубки: [название, ц
   ['Кубок поддержки', 100000, 100, 16, 11], ['Сапфировый кубок', 120000, 100, 17, 1], ['Изумрудный кубок', 130000, 90, 18, 4],
   ['Аметистовый кубок', 140000, 80, 19, 5], ['Кубок из розового кварца', 150000, 70, 20, 2], ['Лавовый кубок', 170000, 60, 21, 7],
   ['Кубок полярной ночи', 190000, 50, 22, 0], ['Кубок рассвета', 220000, 40, 23, 9], ['Неоновый кубок', 260000, 30, 24, 6],
-  ['Бронзовый кубок', 300000, 20, 25, 8], ['Платиновый кубок', 500000, 10, 26, 3], ['Новогодний кубок', 31000, 31, 27, 0, '12-31']].map(a => ({ name: a[0], price: a[1], supply: a[2], b: a[3], p: a[4], only: a[5] || '' }));
+  ['Бронзовый кубок', 300000, 20, 25, 8], ['Платиновый кубок', 500000, 10, 26, 3], ['Новогодний кубок', 31000, 31, 27, 0, '12-31'],
+  // Black Edition: 5 лимиток на чёрном фоне (модель своя, не кубок)
+  ['Часы Noir', 25000, 100, 15, 1, '', 12], ['Перстень Noir', 18000, 150, 15, 7, '', 3], ['Корона Noir', 15000, 200, 15, 9, '', 8], ['Бриллиант Noir', 12000, 250, 15, 8, '', 9], ['Монета Noir', 9000, 300, 15, 11, '', 1]
+].map(a => ({ name: a[0], price: a[1], supply: a[2], b: a[3], p: a[4], only: a[5] || '', m: a[6] === undefined ? 13 : a[6] }));
 const LTD = LTDS[0];
 const ltdSold = (m, k) => k === 0 ? m.ltd.sold : (m.ltd.s || {})[k] || 0;
 const AUC_LEFT = 5, AUC_STEP = 1.05, AUC_MS = 24 * 3600000, AUC_EXT = 10 * 60000;
@@ -1114,7 +1359,7 @@ const ltdOpen = L => !L.only || localMD() === L.only;
 const inAuction = (m, k) => { const left = LTDS[k].supply - ltdSold(m, k); return left > 0 && left <= AUC_LEFT && ltdOpen(LTDS[k]) && LTDS[k].supply > AUC_LEFT; };
 const aucMin = (m, k) => { const a = (m.auc || {})[k]; return a ? Math.ceil(a.bid * AUC_STEP) : LTDS[k].price; };
 const ltdView = (m, viewer) => LTDS.map((L, k) => {
-  const left = Math.max(0, L.supply - ltdSold(m, k)), o = { k, name: L.name, price: L.price, supply: L.supply, b: L.b, p: L.p, left, no: ltdSold(m, k) + 1, open: ltdOpen(L), only: L.only };
+  const left = Math.max(0, L.supply - ltdSold(m, k)), o = { k, name: L.name, price: L.price, supply: L.supply, b: L.b, p: L.p, m: L.m, left, no: ltdSold(m, k) + 1, open: ltdOpen(L), only: L.only };
   if (inAuction(m, k)) { const a = (m.auc || {})[k]; o.auction = true; o.min = aucMin(m, k); if (a) { o.bid = a.bid; o.end = a.end; o.by = users[a.by] ? shownName(users[a.by]) : ''; o.mineBid = a.by === viewer; } }
   return o;
 });
@@ -1181,11 +1426,12 @@ async function buyGift(id, b) {
     if ((u.stars || 0) < L.price) return [409, { error: 'poor' }];
     let no;
     if (lk === 0) no = ++m.ltd.sold; else { (m.ltd.s || (m.ltd.s = {})); no = m.ltd.s[lk] = (m.ltd.s[lk] || 0) + 1; }
-    const g = { id: lk === 0 ? 'L' + no : 'L' + lk + '_' + no, no, ltd: 1, l: lk, m: 13, b: L.b, p: L.p, t: 5 };
+    const g = { id: lk === 0 ? 'L' + no : 'L' + lk + '_' + no, no, ltd: 1, l: lk, m: L.m, b: L.b, p: L.p, t: 5 };
     u.stars -= L.price; statBuy(u, L.price);
     (u.gifts || (u.gifts = [])).push({ ...g, got: Date.now(), paid: L.price });
     if (!u.show) u.show = g.id;
     dirty = true; await save();
+    notify(id, '🎁 Покупка: лимитированный подарок №' + no + ' за ' + L.price + ' ★. Он уже в твоём профиле.');
     return [200, { ...marketView(id), bought: g.id }];
   }
   const i = m.list.findIndex(g => g.id === b.id);
@@ -1201,6 +1447,7 @@ async function buyGift(id, b) {
   if (g.no === 1) m.first = 'sold';
   if (g.admin) m.list.splice(i, 1); else m.list.splice(i, 1, mintGift());
   dirty = true; await save();
+  notify(id, '🎁 Покупка: подарок №' + g.no + ' за ' + price + ' ★. Он уже в твоём профиле.');
   return [200, { ...marketView(id), bought: g.id }];
 }
 async function buyFromPlayer(id, b, m) {
@@ -1235,6 +1482,126 @@ async function hideGifts(id, b) {
   if (b.on) u.hideGifts = true; else delete u.hideGifts;
   dirty = true; await save();
   return [200, marketView(id)];
+}
+async function burnGift(id, b) { // удалить подарок навсегда (нужно подтверждение confirm: true)
+  const u = users[id], i = (u.gifts || []).findIndex(g => g.id === b.id);
+  if (i < 0) return [404, { error: 'no gift' }];
+  const g = u.gifts[i];
+  if (g.sale) return [400, { error: 'on sale' }];
+  if (b.confirm !== true) return [400, { error: 'confirm' }];
+  u.gifts.splice(i, 1);
+  if (u.show === g.id) delete u.show;
+  if (u.shows) u.shows = u.shows.filter(x => x !== g.id);
+  const tr = tradeStore(); for (const o of Object.values(tr.list)) if (o.give === g.id || o.want === g.id) delete tr.list[o.id]; // обмены с этим подарком отменяются
+  dirty = true; await save();
+  notify(id, '🗑 Подарок №' + g.no + ' удалён навсегда.', true);
+  return [200, marketView(id)];
+}
+// ====== Бокс: один бокс с разными призами, приз выбирает только сервер, лента «кто что выбил» ======
+let BOX_COST = Number(process.env.BOX_COST) || 1000;
+// [название, звёзды, крутки, подарок, шанс из 1000, редкость 0..5, пиксели, очки рейтинга]
+// шансы: 15 000 ★ — 10 %, пусто — 35 %. Средний выигрыш выше цены бокса — цену можно поднять через BOX_COST
+const BOX_PRIZES = [['100 ★', 100, 0, 0, 150, 0, 0, 0], ['+50 пикселей', 0, 0, 0, 100, 0, 50, 0], ['+100 очков', 0, 0, 0, 80, 1, 0, 100], ['500 ★', 500, 0, 0, 80, 1, 0, 0], ['3 крутки', 0, 3, 0, 60, 1, 0, 0],
+  ['1 000 ★', 1000, 0, 0, 40, 2, 0, 0], ['5 000 ★', 5000, 0, 0, 20, 3, 0, 0], ['Коллекционный подарок', 0, 0, 1, 20, 4, 0, 0], ['15 000 ★', 15000, 0, 0, 100, 5, 0, 0], ['Пусто', 0, 0, 0, 350, 0, 0, 0]];
+const boxFeed = () => settings.boxFeed || (settings.boxFeed = []);
+// ===== Coder: настройки мини-аппа из админ-панели =====
+// [ключ, раздел, подпись, мин, макс, по умолчанию]. Значения хранятся в settings.cfg, по умолчанию берутся из кода
+const CFG_DEF = [
+  ['charges', 'Пиксели', 'Зарядов пикселей', 1, 100, MAX_CHARGES],
+  ['regen', 'Пиксели', 'Секунд на один заряд', 5, 3600, REGEN_MS / 1000],
+  ['stickerCd', 'Эмодзи', 'Пауза между эмодзи, сек', 0, 3600, STICKER_CD / 1000],
+  ...STICKERS.map(([e, p], i) => ['st' + i, 'Эмодзи', 'Цена ' + e + ', ★', 1, 100000, p]),
+  ['tapPer', 'Хомик', 'Хомков за тап', 1, 100000, TAP.per],
+  ['tapMax', 'Хомик', 'Максимум энергии', 10, 1000000, TAP.max],
+  ['tapRegen', 'Хомик', 'Энергии в секунду', 1, 100000, TAP.regen],
+  ['tapRate', 'Хомик', 'Тапов в секунду (защита)', 1, 60, TAP.rate],
+  ['hamRate', 'Хомик', 'Хомков за 1 ★ при обмене', 10, 10000000, HAMX.rate],
+  ['hamDay', 'Хомик', 'Лимит обмена, ★ в день', 0, 100000, HAMX.day],
+  ['clubCost', 'Клубы', 'Цена создания клуба, ★', 0, 10000000, CLUB_COST],
+  ['clubMax', 'Клубы', 'Мест в клубе', 2, 1000, CLUB_MAX],
+  ['boxCost', 'Бокс', 'Цена бокса, ★', 1, 10000000, BOX_COST],
+  ...BOX_PRIZES.map((p, i) => ['bw' + i, 'Бокс', 'Вес «' + p[0] + '» (из суммы всех весов)', 0, 100000, p[4]]),
+];
+const cfgVal = k => { const d = CFG_DEF.find(x => x[0] === k), v = (settings.cfg || {})[k]; return Number.isInteger(v) && v >= d[3] && v <= d[4] ? v : d[5]; };
+function applyCfg() {
+  MAX_CHARGES = cfgVal('charges'); REGEN_MS = cfgVal('regen') * 1000; STICKER_CD = cfgVal('stickerCd') * 1000;
+  STICKERS.forEach((s, i) => { s[1] = cfgVal('st' + i); });
+  HAMX.rate = cfgVal('hamRate'); HAMX.day = cfgVal('hamDay'); TAP.per = cfgVal('tapPer'); TAP.max = cfgVal('tapMax'); TAP.regen = cfgVal('tapRegen'); TAP.rate = cfgVal('tapRate');
+  CLUB_COST = cfgVal('clubCost'); CLUB_MAX = cfgVal('clubMax'); BOX_COST = cfgVal('boxCost');
+  BOX_PRIZES.forEach((p, i) => { p[4] = cfgVal('bw' + i); });
+  // ивенты поверх настроек
+  if (evOn('px2')) REGEN_MS = Math.round(REGEN_MS / 2);
+  if (evOn('ham2')) TAP.per *= 2;
+  if (evOn('stk')) STICKERS.forEach(s => { s[1] = Math.max(1, Math.ceil(s[1] / 2)); });
+  if (evOn('box')) BOX_PRIZES.forEach(p => { if (p[0] === 'Пусто') p[4] = 0; else if (p[5] >= 3 && p[5] < 5) p[4] *= 2; }); // 15 000 ★ не трогаем — экономика
+}
+const cfgView = () => ({ items: CFG_DEF.map(([k, sec, label, min, max, def]) => ({ k, sec, label, min, max, def, val: cfgVal(k) })), boxChances: BOX_PRIZES.map(p => ({ name: p[0], chance: Math.round(p[4] / boxTotal() * 1000) / 10 })) });
+async function editCfg(b) {
+  if (b.reset === true) { delete settings.cfg; applyCfg(); dirty = true; await save(); return [200, cfgView()]; }
+  const set = b.set && typeof b.set === 'object' ? b.set : {}, next = { ...(settings.cfg || {}) };
+  for (const [k, v] of Object.entries(set)) {
+    const d = CFG_DEF.find(x => x[0] === k);
+    if (!d) return [400, { error: 'bad key', k }];
+    if (!Number.isInteger(v) || v < d[3] || v > d[4]) return [400, { error: 'bad number', k, min: d[3], max: d[4] }];
+    if (v === d[5]) delete next[k]; else next[k] = v;
+  }
+  const old = settings.cfg; settings.cfg = next;
+  if (BOX_PRIZES.every((p, i) => cfgVal('bw' + i) === 0)) { settings.cfg = old; return [400, { error: 'box empty' }]; }
+  applyCfg(); dirty = true; await save();
+  return [200, cfgView()];
+}
+function adminStats() {
+  const all = Object.values(users), day = Date.now() - 24 * HOUR, sum = k => all.reduce((a, u) => a + (Number(u[k]) || 0), 0);
+  return {
+    users: all.length, online: seen.size, banned: all.filter(u => u.banned).length,
+    newDay: all.filter(u => (u.joined || 0) > day).length, activeDay: all.filter(u => (u.lastIn || 0) > day).length,
+    support: tickets().filter(t => t.status !== 'closed').length, supportNew: tickets().filter(t => t.ua).length,
+    stars: sum('stars'), spins: sum('spins'), ham: sum('ham'), gifts: all.reduce((a, u) => a + (u.gifts || []).length, 0),
+    clubs: Object.keys((settings.clubs || {}).list || {}).length, boxOpens: boxFeed().length, game: settings.game !== false,
+    lastCast: settings.lastCast || null,
+  };
+}
+let casting = false;
+async function broadcast(b) { // рассылка всем игрокам через бота
+  const text = String(b.text || '').trim().slice(0, 3500);
+  if (!text) return [400, { error: 'empty' }];
+  if (b.confirm !== true) return [400, { error: 'confirm' }];
+  if (casting) return [409, { error: 'busy' }];
+  const ids = Object.keys(users).filter(k => !users[k].banned && (b.all === true || !users[k].notifyOff));
+  casting = true; settings.lastCast = { t: Date.now(), n: ids.length, text: text.slice(0, 120) }; dirty = true; await save();
+  (async () => { let ok = 0; for (const k of ids) { try { await say(k, text); ok++; } catch (e) {} await new Promise(r => setTimeout(r, 40)); }
+    casting = false; settings.lastCast.ok = ok; dirty = true; save().catch(() => {}); })();
+  return [200, { queued: ids.length }];
+}
+
+const boxTotal = () => BOX_PRIZES.reduce((a, p) => a + p[4], 0) || 1;
+const boxView = id => ({ cost: BOX_COST, stars: users[id].stars || 0, prizes: BOX_PRIZES.map((p, i) => ({ i, name: p[0], chance: Math.round(p[4] / boxTotal() * 1000) / 10, rare: p[5] })), feed: boxFeed().slice(-20).reverse() });
+async function openBox(id) {
+  const u = users[id];
+  if ((u.stars || 0) < BOX_COST) return [409, { error: 'poor', cost: BOX_COST }];
+  u.stars -= BOX_COST;
+  let roll = crypto.randomInt(boxTotal()), i = 0;
+  while (roll >= BOX_PRIZES[i][4]) roll -= BOX_PRIZES[i++][4];
+  const P = BOX_PRIZES[i]; let gift = null;
+  if (P[1]) u.stars += P[1];
+  if (P[2]) u.spins = (u.spins || 0) + P[2];
+  if (P[6]) u.score = (u.score || 0) + P[6];
+  if (P[7]) u.bonus = (u.bonus || 0) + P[7];
+  if (P[3]) { if ((u.gifts || []).length < GIFT_LIMIT) { market(); gift = mintGift(); (u.gifts || (u.gifts = [])).push({ ...gift, got: Date.now(), paid: 0 }); if (!u.show) u.show = gift.id; } else u.stars += 5000; }
+  const feed = boxFeed(); feed.push({ name: shownName(u), prize: P[0], rare: P[5], t: Date.now() }); if (feed.length > 50) feed.splice(0, feed.length - 50);
+  dirty = true; await save();
+  if (P[5] >= 3 && P[0] !== 'Пусто') notify(id, '🎁 Бокс: ты выбил ' + P[0] + '!');
+  return [200, { ...boxView(id), win: i, prize: P[0], gift }];
+}
+const PIN_MAX = 3;
+const showsOf = u => (u.shows || []).map(id => (u.gifts || []).find(g => g.id === id && !g.sale)).filter(Boolean).slice(0, PIN_MAX);
+async function pinGift(id, b) { // до трёх подарков крутятся вокруг аватара и дают фон профилю
+  const u = users[id], g = (u.gifts || []).find(x => x.id === b.id);
+  if (!g) return [404, { error: 'no gift' }];
+  let list = showsOf(u).map(x => x.id).filter(x => x !== b.id);
+  if (b.on) { if (g.sale) return [400, { error: 'on sale' }]; if (list.length >= PIN_MAX) return [409, { error: 'max', max: PIN_MAX }]; list.push(b.id); }
+  u.shows = list; dirty = true; await save();
+  return [200, { ...marketView(id), shows: showsOf(u) }];
 }
 async function showGiftSet(id, b) {
   const u = users[id];
@@ -1335,6 +1702,7 @@ async function openDay(id, day) {
   u.stars = (u.stars || 0) + got;
   if (gotSpins) u.spins = (u.spins || 0) + gotSpins;
   dirty = true; await save();
+  notify(id, '🎄 Адвент, ' + day + ' декабря: +' + got + ' ★' + (gotSpins ? ' и ' + gotSpins + ' круток' : '') + (milestone ? ' (бонус за серию!)' : '') + '. Звёзды уже на балансе.');
   return [200, { ...advent(id), got, base: cell.reward, bonus, milestone, gotSpins }];
 }
 async function editAdvent(b) {
@@ -1377,6 +1745,7 @@ async function spin(id, pay) {
   if (prize.stars) u.stars = (u.stars || 0) + prize.stars;
   if (prize.spins) u.spins = (u.spins || 0) + prize.spins;
   dirty = true; await save();
+  if (prize.stars || prize.spins) notify(id, '🎰 Рулетка: ' + [prize.stars ? '+' + prize.stars + ' ★' : '', prize.spins ? '+' + prize.spins + ' крутка' : ''].filter(Boolean).join(' и ') + '. Зачислено на баланс.', prize.stars < 100);
   return [200, { ...wheel(id), index, kind, prize: { stars: prize.stars, spins: prize.spins } }];
 }
 async function editWheel(b) {
@@ -1696,7 +2065,10 @@ async function newsRoute(path, b, id) {
 // ====== Админ-панель ======
 // Пароль проверяется только здесь, в приложении его нет. Свой пароль можно задать в ADMIN_CODE
 const sha = t => crypto.createHash('sha256').update(String(t).trim().toLowerCase()).digest();
-const ADMIN_HASH = process.env.ADMIN_CODE ? sha(process.env.ADMIN_CODE) : Buffer.from('05afe4cb701b891aa2ce037052134f6581b2d261927e6ca781897413e8c09154', 'hex');
+const ADMIN_HASH = process.env.ADMIN_CODE ? sha(process.env.ADMIN_CODE) : Buffer.from('dbee6d2717d4a28b237c86658918f0be8b169d8ea393ee37915991e6b310953a', 'hex');
+// Токен админа подписан ключом сервера — работает и на Vercel, где память между вызовами не хранится
+const SES_KEY = crypto.createHash('sha256').update('ses:' + (TOKEN || '') + ':' + ADMIN_HASH.toString('hex')).digest();
+function sesOf(t) { const m = /^(\d{1,20})\.(\d{10,16})\.([0-9a-f]{64})$/.exec(String(t || '')); if (!m) return null; const sig = crypto.createHmac('sha256', SES_KEY).update(m[1] + '.' + m[2]).digest(); return crypto.timingSafeEqual(sig, Buffer.from(m[3], 'hex')) ? { id: m[1], until: +m[2] } : null; }
 const SESSION = 12 * HOUR, LOCK = 15 * 60000, sessions = new Map(), fails = new Map();
 let strangerFails = [];
 function login(id, code) {
@@ -1710,10 +2082,8 @@ function login(id, code) {
     return [403, { error: 'wrong code' }];
   }
   fails.delete(id);
-  for (const [k, v] of sessions) if (v.until < now || v.id === id) sessions.delete(k);
-  const token = crypto.randomBytes(24).toString('hex');
-  sessions.set(token, { id, until: now + SESSION });
-  return [200, { token }];
+  const until = now + SESSION, body = id + '.' + until;
+  return [200, { token: body + '.' + crypto.createHmac('sha256', SES_KEY).update(body).digest('hex') }];
 }
 function playerList(q) {
   q = String(q || '').trim().toLowerCase().replace(/^@/, '');
@@ -1754,7 +2124,7 @@ async function editPlayer(b) {
 }
 async function adminRoute(path, b, id) {
   if (path === '/admin/login') return login(id, b.code);
-  const ses = sessions.get(String(b.token));
+  const ses = sesOf(b.token);
   if (!ses || ses.id !== id || ses.until < Date.now()) return [401, { error: 'session' }];
   if (path === '/admin/players') return [200, playerList(b.q)];
   if (path === '/admin/player') return editPlayer(b);
@@ -1765,6 +2135,16 @@ async function adminRoute(path, b, id) {
     return [200, adminState()];
   }
   if (path === '/admin/state') return [200, adminState()];
+  if (path === '/admin/config') return b.set || b.reset ? editCfg(b) : [200, cfgView()];
+  if (path === '/admin/stats') return [200, adminStats()];
+  if (path === '/admin/support') return [200, supAdminList(b)];
+  if (path === '/admin/events') return [200, { ...eventsView(), defs: EVENTS, all: evList().slice(-20).reverse().map(e => ({ ...e, ...EVENTS[e.type] })) }];
+  if (path === '/admin/events/start') return eventStart(b);
+  if (path === '/admin/events/stop') return eventStop(b);
+  if (path === '/admin/support/open') return supAdmin(b, 'open');
+  if (path === '/admin/support/reply') return supAdmin(b, 'reply');
+  if (path === '/admin/support/status') return supAdmin(b, 'status');
+  if (path === '/admin/broadcast') return broadcast(b);
   if (path === '/admin/advent') return editAdvent(b);
   if (path === '/admin/wheel') return editWheel(b);
   if (path === '/admin/payouts') return adminPayouts(b);
@@ -1802,10 +2182,27 @@ async function adminRoute(path, b, id) {
 }
 
 const app = http.createServer((req, res) => {
+  applyCfg();
   const path = req.url.split('?')[0];
   if (req.method === 'OPTIONS') return send(res, 204, '');
+  // Бот через webhook (нужно на Vercel): адрес /tg/<секрет>. Включить: открыть /setup?code=ПАРОЛЬ_АДМИНКИ
+  if (req.method === 'POST' && path === '/tg/' + HOOK) {
+    let raw = ''; req.on('data', c => { raw += c; if (raw.length > 300000) req.destroy(); });
+    req.on('end', () => { let up; try { up = JSON.parse(raw); } catch { return send(res, 200, { ok: true }); }
+      onUpdate(up).catch(e => console.error('Бот:', e.message)).finally(() => send(res, 200, { ok: true })); });
+    return;
+  }
+  if (req.method === 'GET' && path === '/setup') {
+    const q = new URLSearchParams(req.url.split('?')[1] || ''), now = Date.now();
+    if (setupFails.filter(t => now - t < HOUR).length >= 10) return send(res, 429, { error: 'locked' });
+    if (!crypto.timingSafeEqual(sha(q.get('code') || ''), ADMIN_HASH)) { setupFails.push(now); return send(res, 403, { error: 'wrong code' }); }
+    const host = req.headers['x-forwarded-host'] || req.headers.host, url = 'https://' + host + '/tg/' + HOOK;
+    const call = q.get('off') ? api('deleteWebhook', {}) : api('setWebhook', { url, allowed_updates: ['message', 'callback_query', 'my_chat_member', 'chat_join_request'] });
+    return call.then(() => send(res, 200, { ok: true, webhook: q.get('off') ? 'выключен' : 'https://' + host + '/tg/…', note: q.get('off') ? 'бот снова может работать через Render' : 'бот теперь получает сообщения через этот сервер' }))
+      .catch(e => send(res, 500, { error: e.message }));
+  }
   if (req.method === 'GET' && (path === '/' || path === '/index.html')) {
-    try { const page = fs.readFileSync(__dirname + '/index.html'); res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' }); return res.end(page); } catch (e) { /* нет index.html — обычный ответ ниже */ }
+    try { const page = fs.readFileSync(__dirname + '/index.html', 'utf8').replace('<head>', '<head><script>window.API_SAME=1</script>'); res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' }); return res.end(page); } catch (e) { /* нет index.html — обычный ответ ниже */ }
   }
   if (req.method === 'GET' && path === '/board') return send(res, 200, board.join(''));
   if (req.method === 'GET' && path === '/contest') return send(res, 200, { checked: checked || !!contest, url: contest && contest.url, text: contest && contest.text });
@@ -1858,8 +2255,10 @@ const app = http.createServer((req, res) => {
 
     if (path === '/online') {
       seen.set(id, now);
+      const fresh = now - (u.lastIn || 0) > LOGIN_GAP; u.lastIn = now;
+      if (fresh) { dirty = true; loginNote(id, u); }
       for (const [k, t] of seen) if (now - t > 25000) seen.delete(k);
-      return send(res, 200, { online: seen.size, game: settings.game, note: settings.note, stars: u.stars || 0 });
+      return send(res, 200, { online: seen.size, game: settings.game, note: settings.note, stars: u.stars || 0, ham: u.ham || 0, notify: !u.notifyOff, login: fresh, support: supUnread(id), events: eventsView(), cfg: { charges: MAX_CHARGES, regen: REGEN_MS } });
     }
     if (path === '/pixel') {
       if (!settings.game && id !== OWNER_ID) return send(res, 503, { error: 'game off', game: false, note: settings.note });
@@ -1892,7 +2291,8 @@ const app = http.createServer((req, res) => {
     if (path === '/profile/avatar') {
       const u = users[id];
       if (b.image === null) { delete u.aimg; delete u.ava; }
-      else if (typeof b.image === 'string' && b.image.length <= 120000 && /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(b.image)) { u.aimg = b.image; u.ava = Date.now(); }
+      else if (process.env.AVATAR_UPLOAD === '1' && typeof b.image === 'string' && b.image.length <= 120000 && /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(b.image)) { u.aimg = b.image; u.ava = Date.now(); } // своя ава отключена: AVATAR_UPLOAD=1 включает обратно
+      else if (typeof b.image === 'string') return send(res, 403, { error: 'off' });
       else return send(res, 400, { error: 'bad image' });
       dirty = true; return save().then(() => send(res, 200, { ava: u.ava || 0 }));
     }
@@ -1913,6 +2313,10 @@ const app = http.createServer((req, res) => {
     if (path === '/clubs' || path.startsWith('/club/'))
       return clubAct(id, path, b).then(([code, body]) => send(res, code, body)).catch(e => { console.error('Клубы:', e.message); send(res, 500, { error: 'club' }); });
     if (path === '/market') return send(res, 200, marketView(id));
+    if (path === '/box') return send(res, 200, boxView(id));
+    if (path === '/box/open') return openBox(id).then(([code, body]) => send(res, code, body)).catch(e => { console.error('Бокс:', e.message); send(res, 500, { error: 'box' }); });
+    if (path === '/market/burn') return burnGift(id, b).then(([code, body]) => send(res, code, body)).catch(() => send(res, 500, { error: 'burn' }));
+    if (path === '/market/pin') return pinGift(id, b).then(([code, body]) => send(res, code, body)).catch(() => send(res, 500, { error: 'pin' }));
     if (path === '/market/buy' || path === '/market/show' || path === '/market/sell' || path === '/market/unsell' || path === '/market/hide')
       return (path === '/market/buy' ? buyGift(id, b) : path === '/market/hide' ? hideGifts(id, b) : path === '/market/show' ? showGiftSet(id, b) : sellGift(id, b, path === '/market/sell')).then(([code, body]) => send(res, code, body)).catch(e => { console.error('Рынок:', e.message); send(res, 500, { error: 'market' }); });
     if (path === '/withdraw') return send(res, 200, withdraw(id));
@@ -1926,6 +2330,22 @@ const app = http.createServer((req, res) => {
       return setFriend(id, b).then(([code, body]) => send(res, code, body)).catch(e => { console.error('Друзья:', e.message); send(res, 500, { error: 'friend' }); });
     if (path === '/profile/banner')
       return setBanner(id, b).then(([code, body]) => send(res, code, body)).catch(e => { console.error('Баннер:', e.message); send(res, 500, { error: 'banner' }); });
+    if (path === '/support/list') return send(res, 200, supList(id));
+    if (path === '/support/new' || path === '/support/reply' || path === '/support/read' || path === '/support/close') {
+      const p = path === '/support/new' ? supNew(id, b) : supUser(id, b, path.split('/')[2]);
+      return p.then(([code, body]) => send(res, code, body)).catch(e => { console.error('Поддержка:', e.message); send(res, 500, { error: 'support' }); });
+    }
+    if (path === '/notify/settings') {
+      if (typeof b.cat === 'string' && NOTE_CATS.includes(b.cat) && typeof b.on === 'boolean') { u.nmute = { ...(u.nmute || {}) }; if (b.on) delete u.nmute[b.cat]; else u.nmute[b.cat] = true; dirty = true; }
+      else if (typeof b.on === 'boolean') { u.notifyOff = !b.on; dirty = true; }
+      if (typeof b.quiet === 'boolean') { u.nquiet = b.quiet; dirty = true; }
+      return send(res, 200, noteView(u));
+    }
+    if (path === '/stickers') return send(res, 200, stickersView(id));
+    if (path === '/sticker') return placeSticker(id, b).then(([code, body]) => send(res, code, body)).catch(e => { console.error('Эмодзи:', e.message); send(res, 500, { error: 'sticker' }); });
+    if (path === '/tap') return send(res, 200, tapView(id));
+    if (path === '/ham/exchange') { if (b.stars === undefined) return send(res, 200, hamxView(id)); return hamExchange(id, b).then(([code, body]) => send(res, code, body)).catch(() => send(res, 500, { error: 'exchange' })); }
+    if (path === '/tap/hit') { const [code, body] = doTap(id, b); return send(res, code, body); }
     if (path === '/rating') {
       return send(res, 200, rating(id));
     }
@@ -1941,7 +2361,7 @@ if (!SERVERLESS) ready.then(() => app.listen(process.env.PORT || 3000, () => con
 // Vercel: память между вызовами не живёт, поэтому каждый запрос читает состояние из базы и сохраняет его с проверкой версии.
 // Если другой вызов успел записать раньше, запрос просто выполняется заново на свежих данных.
 const { Readable } = require('stream');
-let queue = Promise.resolve(), lastCheck = 0, ver = null, fresh = false;
+let queue = Promise.resolve(), lastTick = 0, lastCheck = 0, ver = null, fresh = false;
 async function loadVer() {
   fresh = false;
   const rows = await readRows();
@@ -1985,6 +2405,11 @@ function handle(req, res) {
       if (Date.now() - lastCheck > (Number(process.env.CHECK_MS) || 120000)) {
         lastCheck = Date.now();
         await Promise.race([checkContest(), new Promise(ok => setTimeout(ok, 5000))]);
+      }
+      if (Date.now() - lastTick > 60000) { // на Vercel нет таймеров: минутные дела делаем во время запросов
+        lastTick = Date.now();
+        await Promise.race([ticks().catch(e => console.error('Тик:', e.message)), new Promise(ok => setTimeout(ok, 4000))]);
+        try { flameRemind(); } catch (e) { console.error('Огонёк:', e.message); }
       }
       const fake = Readable.from(body.length ? [body] : []);
       fake.method = req.method; fake.url = req.url; fake.headers = req.headers;
