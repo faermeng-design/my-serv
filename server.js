@@ -2,7 +2,7 @@
 // ADVENT_OFFSET (часовой пояс календаря, по умолчанию 4).
 // Переменные окружения: BOT_TOKEN (обязательно), DATABASE_URL (или SUPABASE_URL и SUPABASE_KEY), SUPPORT_BOT, PORT, OWNER_ID, DATA_FILE, ADMIN_CODE (пароль админ-панели),
 // GROUP_BOT=1 (бот в группах раздаёт бонусную валюту), BOT_ADMIN_CODE (пароль админ-панели в боте).
-const http = require('http'), crypto = require('crypto'), fs = require('fs'), banner = require('./banner');
+const http = require('http'), crypto = require('crypto'), zlib = require('zlib'), fs = require('fs'), banner = require('./banner');
 
 const SIZE = 500, COLORS = 36, TOP = 400;
 let MAX_CHARGES = 10, REGEN_MS = 60000; // меняются из админ-панели (Coder → Экономика)
@@ -32,14 +32,15 @@ if (PG_URL) {
   const { Pool } = require('pg');
   // внешний адрес Render требует шифрование, внутренний (без точек в имени) нет
   const outside = /@[^/]*\.render\.com/.test(PG_URL);
-  pool = new Pool({ connectionString: PG_URL, max: 2, connectionTimeoutMillis: 15000, query_timeout: 15000, ...(outside ? { ssl: true } : {}) });
+  pool = new Pool({ connectionString: PG_URL, max: 2, connectionTimeoutMillis: 15000, query_timeout: 58000, ...(outside ? { ssl: true } : {}) });
   pool.on('error', e => console.error('База:', e.message));
 }
 const DB_URL = (process.env.SUPABASE_URL || '').replace(/\/+$/, ''), DB_KEY = process.env.SUPABASE_KEY || '';
+const bigMs = str => Math.min(58000, 15000 + Math.round(String(str).length / 1e6 * 9000)); // большая запись — дольше ждём базу
 async function db(query, options = {}) {
   const headers = { apikey: DB_KEY, 'Content-Type': 'application/json', ...options.headers };
   if (DB_KEY.startsWith('eyJ')) headers.Authorization = 'Bearer ' + DB_KEY; // старый формат ключа
-  const r = await fetch(DB_URL + '/rest/v1/telegyou_state' + query, { ...options, headers, signal: AbortSignal.timeout(15000) });
+  const r = await fetch(DB_URL + '/rest/v1/telegyou_state' + query, { ...options, headers, signal: AbortSignal.timeout(options.timeout || 15000) });
   if (!r.ok) throw new Error('Supabase ' + r.status + ': ' + (await r.text()).slice(0, 200));
   return r;
 }
@@ -88,7 +89,7 @@ function save() {
         LOADINFO.from = 'new';
       }
       if (pool) await pool.query('insert into telegyou_state (id, data) values (1, $1) on conflict (id) do update set data = excluded.data, updated_at = now()', [JSON.stringify(data)]);
-      else if (DB_URL) await db('?on_conflict=id', { method: 'POST', headers: { Prefer: 'resolution=merge-duplicates,return=minimal' }, body: JSON.stringify({ id: 1, data, updated_at: new Date().toISOString() }) });
+      else if (DB_URL) { const body = JSON.stringify({ id: 1, data, updated_at: new Date().toISOString() }); await db('?on_conflict=id', { method: 'POST', headers: { Prefer: 'resolution=merge-duplicates,return=minimal' }, body, timeout: bigMs(body) }); }
       else { fs.writeFileSync(DATA_FILE + '.tmp', JSON.stringify(data)); fs.renameSync(DATA_FILE + '.tmp', DATA_FILE); }
     } catch (e) { dirty = true; console.error('Не удалось сохранить:', e.message); }
   })().finally(() => { saving = null; });
@@ -124,10 +125,21 @@ const LOGIN_GAP = 30 * 60000; // «вход» — если игрока не б�
 const NOTE_CATS = ['login', 'game', 'market', 'club'];
 const noteCat = text => /^👋/.test(text) ? 'login' : /клуб/i.test(text) ? 'club' : /^(🎁 Покупка|🗑 Подарок)/.test(text) ? 'market' : 'game';
 function noteView(u) { const m = u.nmute || {}; return { notify: !u.notifyOff, quiet: !!u.nquiet, cats: Object.fromEntries(NOTE_CATS.map(c => [c, !m[c]])) }; }
+// кнопка «Войти в игру» под сообщениями бота: открывает мини-апп прямо в чате
+const appUrl = () => (process.env.APP_URL || settings.appUrl || '').replace(/\/+$/, '');
+function playKb(urlOnly) {
+  const u = appUrl();
+  if (u && !urlOnly) return { inline_keyboard: [[{ text: '🎮 Войти в игру', web_app: { url: u + '/' } }]] };
+  return botName ? { inline_keyboard: [[{ text: '🎮 Войти в игру', url: 'https://t.me/' + botName + '?startapp' }]] } : undefined;
+}
+async function sayPlay(id, text, opts) { // если Telegram не принял web_app-кнопку — шлём со ссылкой на мини-апп
+  try { return await say(id, text, { ...opts, reply_markup: playKb() }); }
+  catch (e) { if (/button|web_app|keyboard|markup/i.test(e.message || '')) return say(id, text, { ...opts, reply_markup: playKb(true) }); throw e; }
+}
 function notify(id, text, silent) {
   const u = users[id]; if (!u || u.notifyOff) return;
   if (u.nmute && u.nmute[noteCat(text)]) return;
-  say(id, text, { parse_mode: 'HTML', disable_web_page_preview: true, disable_notification: !!silent || !!u.nquiet }).catch(() => {}); // если бот не запущен у игрока — молча пропускаем
+  sayPlay(id, text, { parse_mode: 'HTML', disable_web_page_preview: true, disable_notification: !!silent || !!u.nquiet }).catch(() => {}); // если бот не запущен у игрока — молча пропускаем
 }
 // ===== Анимированный баннер в личку бота, когда игроку что-то выпало =====
 // mp4 из папки anim/ загружается в Telegram один раз, дальше шлётся по file_id
@@ -140,11 +152,12 @@ async function winAnim(id, key, text, silent) {
   if (u.nmute && u.nmute[noteCat(text)]) return;
   const ids = settings.animIds || (settings.animIds = {}), file = ANIM_DIR + '/' + key + '.mp4';
   const extra = { caption: text, parse_mode: 'HTML', disable_notification: !!silent || !!u.nquiet };
-  if (botName) extra.reply_markup = { inline_keyboard: [[{ text: '🎮 Открыть Telegyou', url: 'https://t.me/' + botName + '?startapp' }]] };
+  const kb = playKb(); if (kb) extra.reply_markup = kb;
   try {
     if (ids[key]) {
       const r = await (await fetch(TG_API + 'sendAnimation', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ chat_id: id, animation: ids[key], ...extra }), signal: AbortSignal.timeout(20000) })).json();
       if (r.ok) return;
+      if (/button|web_app|keyboard|markup/i.test(r.description || '') && appUrl()) { extra.reply_markup = playKb(true); const r2 = await (await fetch(TG_API + 'sendAnimation', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ chat_id: id, animation: ids[key], ...extra }), signal: AbortSignal.timeout(20000) })).json(); if (r2.ok) return; }
       if (!/file|wrong|identifier/i.test(r.description || '')) throw new Error(r.description); delete ids[key];
     }
     if (!fs.existsSync(file)) throw new Error('нет файла ' + key);
@@ -186,7 +199,7 @@ async function placeSticker(id, b) {
   u.stars -= price; u.stk = now;
   list.push({ x: b.x, y: b.y, i, by: id, t: now });
   dirty = true; await save();
-  notify(id, '🖼 Стикер «' + STICKERS[i][0] + '» на поле (' + b.x + ', ' + b.y + ') за ' + price + ' ★. Провисит час, следующий — через минуту.', true);
+  winAnim(id, 'sticker', '🖼 Стикер «' + html(STICKERS[i][0]) + '» на поле (' + b.x + ', ' + b.y + ') за ' + price + ' ★. Провисит час, следующий — через минуту.', true).catch(() => {});
   return [200, stickersView(id)];
 }
 
@@ -200,12 +213,12 @@ async function putRow(id, data) {
 }
 async function putRow1(id, data) {
   if (pool) await pool.query('insert into telegyou_state (id, data) values ($1, $2) on conflict (id) do update set data = excluded.data, updated_at = now()', [id, JSON.stringify(data)]);
-  else if (DB_URL) await db('?on_conflict=id', { method: 'POST', headers: { Prefer: 'resolution=merge-duplicates,return=minimal' }, body: JSON.stringify({ id, data, updated_at: new Date().toISOString() }) });
+  else if (DB_URL) { const body = JSON.stringify({ id, data, updated_at: new Date().toISOString() }); await db('?on_conflict=id', { method: 'POST', headers: { Prefer: 'resolution=merge-duplicates,return=minimal' }, body, timeout: bigMs(body) }); }
   else fs.writeFileSync(DATA_FILE + '.backup' + id, JSON.stringify(data));
 }
 async function getRow(id) {
   if (pool) { const r = (await pool.query('select data from telegyou_state where id = $1', [id])).rows[0]; return r ? r.data : null; }
-  if (DB_URL) { const r = (await (await db('?id=eq.' + id + '&select=data')).json())[0]; return r ? r.data : null; }
+  if (DB_URL) { const r = (await (await db('?id=eq.' + id + '&select=data', { timeout: 58000 })).json())[0]; return r ? r.data : null; }
   const f = DATA_FILE + '.backup' + id; return fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, 'utf8')) : null;
 }
 function bkSummary() { const all = Object.values(users); return { users: all.length, stars: all.reduce((a, u) => a + (Number(u.stars) || 0), 0), gifts: all.reduce((a, u) => a + (u.gifts || []).length, 0) }; }
@@ -221,12 +234,16 @@ async function makeBackup(note, by) {
 async function restoreBackup(slot) {
   const d = await getRow(slot);
   if (!d || typeof d.board !== 'string' || d.board.length !== SIZE * SIZE || !d.users) return [404, { error: 'no backup' }];
-  const keep = bkList().filter(b => b.slot !== -9), safety = { slot: -9, at: Date.now(), note: 'Копия перед восстановлением', by: 'auto', ...bkSummary() };
-  await putRow(-9, { ...snapshot(), backupMeta: safety });
+  await applyBackup(d);
+  return [200, { ok: true, restored: slot, ...bkView() }];
+}
+async function applyBackup(d) { // копия 🛟 текущих данных, затем замена
+  const keep = bkList().filter(b => b.slot !== -9 && b.slot !== -8), safety = { slot: -9, at: Date.now(), note: 'Копия перед восстановлением', by: 'auto', ...bkSummary() };
+  try { await putRow(-9, { ...snapshot(), backupMeta: safety }); }
+  catch (e) { throw new Error('копия 🛟 не записалась (' + String(e.message).slice(0, 90) + ') — ничего не заменено'); }
   board = d.board.split(''); users = d.users; payouts = d.payouts || []; contest = d.contest || null; closedAt = d.closedAt || 0; support = d.support || support; news = d.news || [];
   posts = d.posts || []; stats = d.stats || {}; settings = d.settings || settings; edits = d.edits || {}; wallet = d.wallet || {}; groups = d.groups || {}; joins = d.joins || {};
   settings.backups = keep.concat([safety]); applyCfg(); dirty = true; await save();
-  return [200, { ok: true, restored: slot, ...bkView() }];
 }
 // бэкап файлом владельцу в бота
 async function sendBackupData(d, caption, name) {
@@ -243,19 +260,20 @@ async function bkSend(slot) {
   await sendBackupData(d, '💾 Бэкап Telegyou · ' + day + (m.note ? ' · ' + m.note : '') + '\n👥 игроков: ' + Object.keys(d.users || {}).length + '\n\nЗагрузить обратно: Coder → Бэкапы → «Загрузить свой бэкап».', 'telegyou-backup-' + day.replace(/[ :]/g, '-') + '.json');
   return [200, { ok: true }];
 }
-// свой бэкап из файла: проверка, копия 🛟 текущих данных, затем замена
+// свой бэкап из файла: проверка, копия 🛟 текущих данных, затем замена (файл можно прислать сжатым gzip)
 async function bkUpload(b) {
-  const d = b.data;
   if (b.confirm !== true) return [400, { error: 'confirm' }];
+  let d = b.data;
+  if (typeof b.gz === 'string') { try { d = JSON.parse(zlib.gunzipSync(Buffer.from(b.gz, 'base64')).toString('utf8')); } catch (e) { return [400, { error: 'bad file' }]; } }
   if (!d || typeof d !== 'object' || typeof d.board !== 'string' || d.board.length !== SIZE * SIZE || !/^[0-9a-z]+$/.test(d.board) || !d.users || typeof d.users !== 'object' || Array.isArray(d.users)) return [400, { error: 'bad file' }];
   const n = Object.keys(d.users).length;
   if (!n) return [400, { error: 'no users' }];
-  const slot = -8; await putRow(slot, { ...d, backupMeta: { slot, at: Date.now(), note: 'Загружен из файла', by: 'admin' } });
-  const res = await restoreBackup(slot);
-  if (res[0] !== 200) return res;
-  const list = bkList().filter(x => x.slot !== slot); list.push({ slot, at: Date.now(), note: 'Загружен из файла', by: 'admin', ...bkSummary() }); settings.backups = list; dirty = true; await save();
-  notify(OWNER_ID, '📥 Загружен бэкап из файла: ' + n + ' игроков. Прежние данные сохранены в копию 🛟.');
-  return [200, { ok: true, users: n, ...bkView() }];
+  const clean = {}; for (const k of ['board', 'users', 'payouts', 'contest', 'closedAt', 'support', 'news', 'posts', 'stats', 'settings', 'edits', 'wallet', 'groups', 'joins']) if (d[k] !== undefined) clean[k] = d[k];
+  if (clean.settings && typeof clean.settings === 'object') { delete clean.settings.cast; }
+  await applyBackup(clean);
+  const saved = SERVERLESS ? true : !dirty;
+  notify(OWNER_ID, '📥 Загружен бэкап из файла: ' + n + ' игроков. Прежние данные сохранены в копию 🛟.' + (saved ? '' : ' База пока не приняла запись — сервер повторит сам.'));
+  return [200, { ok: true, users: n, saved, ...bkView() }];
 }
 // ===== Реф-ссылки владельца: кто пришёл по ссылке =====
 const srcLinks = () => settings.srcLinks || (settings.srcLinks = []);
@@ -382,7 +400,7 @@ async function supAdmin(b, act) {
     return [200, { ticket: supView(tk, true) }]; }
   const text = supText(b.text); if (text.trim().length < 1) return [400, { error: 'short' }];
   tk.msgs.push({ from: 'admin', text, t: Date.now() }); tk.status = 'answered'; tk.upd = Date.now(); tk.uu = true; tk.ua = false; dirty = true; await save();
-  notify(tk.uid, `🛟 Поддержка ответила на обращение №${tk.id}:\n\n${text.slice(0, 800)}\n\nОткрой приложение → Поддержка, чтобы ответить.`);
+  winAnim(tk.uid, 'support', `🛟 Поддержка ответила на обращение №${tk.id}:\n\n${html(text.slice(0, 800))}\n\nОткрой приложение → Поддержка, чтобы ответить.`).catch(() => {});
   return [200, { ticket: supView(tk, true) }];
 }
 
@@ -403,7 +421,7 @@ async function hamExchange(id, b) {
   if ((u.ham || 0) < cost) return [409, { error: 'poor', need: cost, ...v }];
   const d = dayKey();
   u.ham -= cost; u.stars = (u.stars || 0) + n; u.hx = { d, n: (u.hx && u.hx.d === d ? u.hx.n : 0) + n }; dirty = true; await save();
-  if (n >= 50) notify(id, `🐹→⭐ Обмен: −${cost} хомков, +${n} ★`, true);
+  if (n >= 50) winAnim(id, 'ham_exchange', `🐹→⭐ <b>Обмен хомков</b>: −${cost} хомков, +${n} ★. Звёзды уже на балансе.`, true).catch(() => {});
   return [200, { ok: true, got: n, spent: cost, ...hamxView(id) }];
 }
 function doTap(id, b) {
@@ -414,7 +432,7 @@ function doTap(id, b) {
   const before = tapTop(id).rank;
   u.ham = (u.ham || 0) + n * TAP.per; u.en = e - n * TAP.per; u.ent = now; u.tapT = now; dirty = true;
   const v = tapView(id);
-  if (n && v.rank && v.rank <= 20 && (!before || v.rank < before) && now - (u.tapNote || 0) > 10 * 60000) { u.tapNote = now; notify(id, '🐹 Ты поднялся на <b>#' + v.rank + '</b> в топе тапперов Хомика!', true); }
+  if (n && v.rank && v.rank <= 20 && (!before || v.rank < before) && now - (u.tapNote || 0) > 10 * 60000) { u.tapNote = now; winAnim(id, 'ham_top', '🐹 Ты поднялся на <b>#' + v.rank + '</b> в топе тапперов Хомика!', true).catch(() => {}); }
   return [200, { ...v, got: n * TAP.per }];
 }
 
@@ -1177,7 +1195,7 @@ async function sendChat(id, b) {
   const n = streakNow(c), me = users[id];
   say(pid, '💬 ' + html(shownName(me)) + (n ? ' 🔥' + n : '') + ':\n' + html(text) + '\n\n' + (up ? (n === 1 ? '🔥 Огонёк зажёгся! Пишите друг другу каждый день\n' : '🔥 Огонёк продлён: ' + n + '\n') : '') + (rw ? '🎁 Награда за огонёк: +' + rw + ' ★ каждому!\n' : '') + 'Ответь на это сообщение, и ответ уйдёт другу.', { parse_mode: 'HTML' })
     .then(m => { if (m && m.message_id) { fRoutes.set(m.message_id, { from: id, to: pid }); if (fRoutes.size > 3000) fRoutes.delete(fRoutes.keys().next().value); } }).catch(() => {});
-  if (rw) say(id, '🎁 Огонёк с ' + html(shownName(users[pid])) + ' ' + n + ' дн.: +' + rw + ' ★!', { parse_mode: 'HTML' }).catch(() => {});
+  if (rw) winAnim(id, 'flame', '🔥 <b>Огонёк</b> с ' + html(shownName(users[pid])) + ' ' + n + ' дн.: +' + rw + ' ★!').catch(() => {});
   return [200, { ...chatView(id, pid), reward: rw, lit: up ? n : 0 }];
 }
 async function chatAct(id, path, b) {
@@ -1300,7 +1318,7 @@ async function auctionBid(id, b) {
   if ((u.stars || 0) < amount) return [409, { error: 'poor' }];
   const now = Date.now();
   u.stars -= amount;
-  if (a) { const pv = users[a.by]; if (pv) { pv.stars = (pv.stars || 0) + a.bid; say(a.by, '⚡ Твою ставку ' + a.bid + ' ★ на «' + html(LTDS[k].name) + '» перебили. Звёзды возвращены.', { parse_mode: 'HTML' }).catch(() => {}); } }
+  if (a) { const pv = users[a.by]; if (pv) { pv.stars = (pv.stars || 0) + a.bid; winAnim(a.by, 'auction_outbid', '⚡ Твою ставку ' + a.bid + ' ★ на «' + html(LTDS[k].name) + '» перебили. Звёзды возвращены.').catch(() => {}); } }
   m.auc[k] = { bid: amount, by: id, end: a ? Math.max(a.end, now + AUC_EXT) : now + AUC_MS };
   dirty = true; await save();
   return [200, marketView(id)];
@@ -1317,7 +1335,7 @@ async function auctionSettle() {
     const g = { id: Number(k) === 0 ? 'L' + no : 'L' + k + '_' + no, no, ltd: 1, l: Number(k), m: L.m, b: L.b, p: L.p, t: 5 };
     (u.gifts || (u.gifts = [])).push({ ...g, got: now, paid: a.bid }); statBuy(u, a.bid);
     if (!u.show) u.show = g.id;
-    say(a.by, '🏆 Ты выиграл аукцион: «' + html(L.name) + '» № ' + no + ' за ' + a.bid + ' ★!', { parse_mode: 'HTML' }).catch(() => {});
+    winAnim(a.by, 'auction_win', '🏆 Ты выиграл аукцион: «' + html(L.name) + '» № ' + no + ' за ' + a.bid + ' ★! Подарок уже в профиле.').catch(() => {});
     dirty = true;
   }
   if (dirty) await save();
@@ -1384,7 +1402,7 @@ async function dqClaim(id, b) {
     add = DQ_ALL + Math.min(u.dqs, DQ_STREAK_MAX) * DQ_STREAK_STEP;
   }
   q.got.push(i); u.stars = (u.stars || 0) + add; dirty = true; await save();
-  notify(id, '✅ Задания дня: +' + add + ' ★ зачислено.', true);
+  winAnim(id, 'daily', '✅ <b>Задания дня</b>: +' + add + ' ★ зачислено.', true).catch(() => {});
   return [200, { ...dqView(id), added: add, stars: u.stars }];
 }
 const backupJson = () => JSON.stringify({ saved: Date.now(), board: board.join(''), users, payouts, contest, closedAt, support, news, posts, stats, settings, edits, wallet, groups, joins });
@@ -1543,8 +1561,8 @@ function refReward(rid, newId) {
   let extra = 0; const cnt = r.invited || 0;
   if (REF_MILES[cnt] && !(r.refMiles || (r.refMiles = [])).includes(cnt)) { r.refMiles.push(cnt); extra = REF_MILES[cnt]; r.stars += extra; r.refEarn += extra; }
   dirty = true;
-  say(rid, '🤝 По твоей ссылке пришёл ' + html(shownName(n)) + '! +' + REF_STARS + ' ★' + (extra ? ' и бонус за ' + cnt + ' друзей: +' + extra + ' ★' : '') + '. Ты получаешь ещё ' + Math.round(REF_PCT * 100) + '% от его покупок подарков.', { parse_mode: 'HTML' }).catch(() => {});
-  say(newId, '🎁 Добро пожаловать! Тебе начислено +' + REF_WELCOME + ' ★.').catch(() => {});
+  winAnim(rid, 'ref_friend', '🤝 По твоей ссылке пришёл <b>' + html(shownName(n)) + '</b>! +' + REF_STARS + ' ★' + (extra ? ' и бонус за ' + cnt + ' друзей: +' + extra + ' ★' : '') + '. Ты получаешь ещё ' + Math.round(REF_PCT * 100) + '% от его покупок подарков.').catch(() => {});
+  winAnim(newId, 'welcome', '🎉 <b>Добро пожаловать в Telegyou!</b> Тебе начислено +' + REF_WELCOME + ' ★ за вход по приглашению.').catch(() => {});
 }
 const refCut = (u, price) => { const r = u.ref && u.counted && users[u.ref]; if (!r) return; const cut = Math.floor(price * REF_PCT); if (cut > 0) { r.stars = (r.stars || 0) + cut; r.refEarn = (r.refEarn || 0) + cut; } };
 const statBuy = (u, price) => { refCut(u, price); const t = ust(u); t.bought++; if (price > t.maxPaid) t.maxPaid = price; }; // лимитированный «Кубок поддержки»: 100 штук, цена 100 000 ★
@@ -1771,8 +1789,8 @@ function adminFeed() {
 }
 let castBusy = false;
 async function castSay(k, text) { // сначала с разметкой (<b>, ссылки), при ошибке разметки — простым текстом
-  try { await say(k, text, { parse_mode: 'HTML', disable_web_page_preview: true }); }
-  catch (e) { if (/parse|entities|tag/i.test(e.message)) await say(k, text.replace(/<[^>]*>/g, '')); else throw e; }
+  try { await sayPlay(k, text, { parse_mode: 'HTML', disable_web_page_preview: true }); }
+  catch (e) { if (/parse|entities|tag/i.test(e.message)) await sayPlay(k, text.replace(/<[^>]*>/g, ''), {}); else throw e; }
 }
 async function broadcast(b) { // рассылка всем игрокам через бота
   const text = String(b.text || '').trim().slice(0, 3500);
@@ -2508,6 +2526,8 @@ async function adminRoute(path, b, id) {
 const app = http.createServer((req, res) => {
   applyCfg();
   const path = req.url.split('?')[0];
+  // адрес мини-аппа для кнопки «Войти в игру» узнаём из запросов самого приложения
+  if (req.method === 'POST' && !process.env.APP_URL && settings && !settings.appUrl) { const o = String(req.headers.origin || ''); if (/^https:\/\/[a-z0-9.-]+$/i.test(o) && !/telegram\.org|t\.me|localhost|127\.0\./i.test(o)) { settings.appUrl = o; dirty = true; } }
   if (req.method === 'OPTIONS') return send(res, 204, '');
   // Бот через webhook (нужно на Vercel): адрес /tg/<секрет>. Включить: открыть /setup?code=ПАРОЛЬ_АДМИНКИ
   if (req.method === 'POST' && path === '/tg/' + HOOK) {
@@ -2531,10 +2551,13 @@ const app = http.createServer((req, res) => {
     if (setupFails.filter(t => now - t < HOUR).length >= 10) return send(res, 429, { error: 'locked' });
     if (!crypto.timingSafeEqual(sha(q.get('code') || ''), ADMIN_HASH)) { setupFails.push(now); return send(res, 403, { error: 'wrong code' }); }
     const host = req.headers['x-forwarded-host'] || req.headers.host, url = 'https://' + host + '/?v=' + BUILD;
+    settings.appUrl = 'https://' + host; dirty = true; save();
     return api('setChatMenuButton', { menu_button: { type: 'web_app', text: q.get('text') || 'Играть', web_app: { url } } })
       .then(() => send(res, 200, { ok: true, menu: url, note: 'Кнопка бота теперь открывает эту версию. Закрой и снова открой бота в Telegram.' }))
       .catch(e => send(res, 500, { error: e.message }));
   }
+  // рассылка: следующий кусок (на Vercel сервер вызывает это сам)
+  if (req.method === 'GET' && path === '/cast/tick') { const c = settings.cast; return send(res, 200, { left: c ? c.ids.length - c.i : 0 }); }
   // проверка после обновления: откуда сервер взял данные и сколько игроков (без секретов)
   if (req.method === 'GET' && path === '/status') {
     const all = Object.values(users || {});
@@ -2725,10 +2748,12 @@ async function saveVer() { // true, если запись прошла; false, �
     const okv = r.rowCount === 1; if (okv) { ver = next; fresh = false; } return okv;
   }
   if (fresh) {
-    const r = await db('?on_conflict=id&columns=id', { method: 'POST', headers: { Prefer: 'resolution=ignore-duplicates,return=representation' }, body: JSON.stringify({ id: 1, data, updated_at: new Date().toISOString() }) });
+    const body = JSON.stringify({ id: 1, data, updated_at: new Date().toISOString() });
+    const r = await db('?on_conflict=id&columns=id&select=id', { method: 'POST', headers: { Prefer: 'resolution=ignore-duplicates,return=representation' }, body, timeout: bigMs(body) });
     const okv = (await r.json()).length === 1; if (okv) { ver = next; fresh = false; } return okv;
   }
-  const r = await db('?id=eq.1&data->>ver=' + (ver == null ? 'is.null' : 'eq.' + ver), { method: 'PATCH', headers: { Prefer: 'return=representation' }, body: JSON.stringify({ data, updated_at: new Date().toISOString() }) });
+  const body = JSON.stringify({ data, updated_at: new Date().toISOString() });
+  const r = await db('?id=eq.1&data->>ver=' + (ver == null ? 'is.null' : 'eq.' + ver) + '&select=id', { method: 'PATCH', headers: { Prefer: 'return=representation' }, body, timeout: bigMs(body) });
   const okv = (await r.json()).length === 1; if (okv) { ver = next; fresh = false; } return okv;
 }
 function readBody(req) {
@@ -2736,14 +2761,17 @@ function readBody(req) {
     const parts = []; let n = 0;
     req.on('data', c => { n += c.length; if (n > (String(req.url).indexOf('/admin/backup/upload') >= 0 ? 25000000 : 800000)) { req.destroy(); no(new Error('большой запрос')); } else parts.push(c); });
     req.on('end', () => ok(Buffer.concat(parts)));
+    req.on('aborted', () => ok(Buffer.concat(parts))); req.on('close', () => ok(Buffer.concat(parts))); // клиент ушёл — не висим
     req.on('error', no);
   });
 }
 function handle(req, res) {
+  const bodyP = readBody(req); bodyP.catch(() => {}); // тело читаем сразу, не дожидаясь очереди
+  let tick = false;
   const run = async () => {
     await ready;
     if (!pool && !DB_URL) throw new Error('нет базы: задай SUPABASE_URL и SUPABASE_KEY');
-    const body = await readBody(req);
+    const body = await bodyP;
     for (let attempt = 0; attempt < 8; attempt++) {
       await loadVer();
       if (Date.now() - lastCheck > (Number(process.env.CHECK_MS) || 120000)) {
@@ -2776,10 +2804,13 @@ function handle(req, res) {
         if (!(await saveVer())) continue; // базу изменили раньше: повторяем на свежих данных
       }
       res.writeHead(cap.status, cap.headers); res.end(Buffer.concat(cap.chunks));
-      if (settings.cast && settings.cast.i < settings.cast.ids.length) await castChunk().catch(e => console.error('Рассылка:', e.message));
+      if (settings.cast && settings.cast.i < settings.cast.ids.length) {
+        await castChunk().catch(e => console.error('Рассылка:', e.message));
+        if (settings.cast && settings.cast.i < settings.cast.ids.length) tick = true; // продолжение — новым запросом к себе (уже вне очереди)
+      }
       if (ANIM_LATER.length) { // отправляем баннеры, пока функция ещё жива
         const jobs = ANIM_LATER.splice(0); winAnim.now = true;
-        try { await Promise.race([Promise.allSettled(jobs.map(j => winAnim(...j))), new Promise(ok => setTimeout(ok, 15000))]); } finally { winAnim.now = false; }
+        try { await Promise.race([Promise.allSettled(jobs.map(j => winAnim(...j))), new Promise(ok => setTimeout(ok, 8000))]); } finally { winAnim.now = false; }
         if (dirty) { dirty = false; await saveVer().catch(() => {}); } // запомненный file_id
       }
       return;
@@ -2788,6 +2819,9 @@ function handle(req, res) {
   };
   const p = queue.then(run, run).catch(e => { console.error('Vercel:', e.message); if (!res.headersSent) send(res, 500, { error: 'server' }); });
   queue = p;
-  return p;
+  return p.then(async () => { // рассылка дальше: следующий кусок отправит новый вызов функции
+    if (!tick) return; const host = req.headers['x-forwarded-host'] || req.headers.host; if (!host) return;
+    await fetch((process.env.SELF_PROTO || 'https') + '://' + host + '/cast/tick', { signal: AbortSignal.timeout(2500) }).catch(() => {});
+  });
 }
 module.exports = handle;
