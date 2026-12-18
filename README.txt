@@ -1,4 +1,12 @@
-Telegyou 3.3 — сервер + мини-апп (Vercel или Render)
+Telegyou 2.0 — сервер + мини-апп (Vercel или Render)
+
+ПОСЛЕ КАЖДОГО ОБНОВЛЕНИЯ (важно, иначе Telegram показывает старую версию):
+  1) https://ТВОЙ-АДРЕС/status            — проверка: db должна быть supabase, key — service_role (верный),
+                                            loaded: base, players — твоё число игроков.
+  2) https://ТВОЙ-АДРЕС/setmenu?code=ПАРОЛЬ — кнопка «Играть» в боте начнёт открывать именно этот адрес
+                                            (с меткой сборки, чтобы Telegram не брал старую из кэша).
+  3) Закрой бота в Telegram и открой заново. Внизу профиля видна строка «Telegyou 2.0 · дата · сервер …».
+
 
 Данные из прошлой версии сохранены:
   Supabase:   https://kaizmjisavfdpwpfmcym.supabase.co
